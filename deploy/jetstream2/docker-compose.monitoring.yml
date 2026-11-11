@@ -67,6 +67,10 @@ services:
     logging: *logging
     depends_on: [prometheus]
 
+  # /software is the Jetstream2 Ceph share (autofs, ro). Its statfs stalls for
+  # 10s+ when the Ceph MDS is slow, which pushed the whole scrape past the 10s
+  # scrape_timeout and turned every node_* alert into DatasourceNoData
+  # (2026-11-11). Nothing here depends on that mount, so it is excluded.
   # Host CPU/RAM/disk. Read-only mounts; pid:host is required to read process
   # and filesystem state. Also serves af3cache_pgdata_mounted, written to the
   # textfile dir every 5 min by helpers/volume_guard.sh.
@@ -79,7 +83,7 @@ services:
       - --path.procfs=/host/proc
       - --path.sysfs=/host/sys
       - --collector.textfile.directory=/var/lib/node_exporter/textfile
-      - --collector.filesystem.mount-points-exclude=^/(dev|proc|sys|run|var/lib/docker/.+)($$|/)
+      - --collector.filesystem.mount-points-exclude=^/(dev|proc|sys|run|software|var/lib/docker/.+)($$|/)
     volumes:
       - /:/host:ro,rslave
       - /var/lib/node_exporter/textfile:/var/lib/node_exporter/textfile:ro

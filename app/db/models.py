@@ -160,6 +160,9 @@ class MsaIngestion(Base):
         DateTime(timezone=True), nullable=False
     )
     requester: Mapped[str | None] = mapped_column(Text)
+    # The msa_in_flight_claims.id this upload request closed (0018). No FK:
+    # the claim row is deleted at close-out.
+    in_flight_claim_id: Mapped[str | None] = mapped_column(UUID(as_uuid=False))
     reject_reason: Mapped[str | None] = mapped_column(Text)
     cache_entry_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("msa_cache_entries.id", ondelete="SET NULL")
@@ -170,6 +173,30 @@ class MsaIngestion(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
+
+
+class MsaInFlightClaim(Base):
+    """Best-effort "an alignment is being computed" claim (UNLOGGED, 0018).
+    All access is raw SQL in app/services/in_flight_service.py; mapped here
+    only to mirror the schema. `id` is the claimant's secret."""
+
+    __tablename__ = "msa_in_flight_claims"
+
+    id: Mapped[str] = mapped_column(UUID(as_uuid=False), primary_key=True)
+    seq_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    seq_length: Mapped[int | None] = mapped_column(Integer)
+    db_version: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(
+        Text, nullable=False, default="claimed", server_default="claimed"
+    )
+    requester: Mapped[str | None] = mapped_column(Text)
+    job_id: Mapped[str | None] = mapped_column(Text)
+    expected_duration_seconds: Mapped[int | None] = mapped_column(Integer)
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    last_heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class ReclassJob(Base):

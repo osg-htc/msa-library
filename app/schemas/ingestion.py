@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.core.hashing import is_valid_seq_hash
 
@@ -36,6 +36,16 @@ class UploadRequest(BaseModel):
     declared_size_bytes: int = Field(gt=0)
     declared_sha256: str
     requester: str | None = None
+    # The id returned by POST /v1/in-flight/claims, if the job made a claim.
+    # Deliberately a lenient string: in-flight tracking is best-effort, so a
+    # malformed or unknown id is ignored and never fails the upload request.
+    in_flight_claim_id: str | None = None
+
+    @field_validator("in_flight_claim_id", mode="before")
+    @classmethod
+    def _lenient_claim_id(cls, v: object) -> str | None:
+        # A number, bool, object, ... must not 422 the upload: drop it.
+        return v if isinstance(v, str) else None
 
     @model_validator(mode="after")
     def _check(self) -> UploadRequest:

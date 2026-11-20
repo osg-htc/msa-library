@@ -4118,6 +4118,88 @@
       }
     },
     {
+      "id": 67,
+      "type": "timeseries",
+      "title": "In-flight claims",
+      "description": "msa_in_flight_claims rows by status and state. open = a job is computing that alignment; expired = past expires_at, hidden from queries and waiting for the prune (helpers/prune_in_flight.sh, every 15 min), so expired should return to 0 within 15 min. Flat zero with claims known to exist = the exporter role is missing its grant/RLS policy on the table.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "af3cache-prom"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 111
+      },
+      "maxDataPoints": 1000,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "af3cache-prom"
+          },
+          "editorMode": "code",
+          "expr": "sum by (status, state) (af3cache_in_flight_claims_count) or vector(0)",
+          "legendFormat": "{{status}} / {{state}}",
+          "refId": "A",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 12,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "normal"
+            }
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/ expired$/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
       "id": 60,
       "type": "timeseries",
       "title": "Sweeper outcomes (per hour)",

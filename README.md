@@ -51,10 +51,31 @@ OSPool job ──HTTP──> FastAPI (this repo) ──> PostgreSQL
   `VERIFY_CONCURRENCY` now surfaces ≥ 30 min later instead of as a 503 the job
   retries. A repeat callback on a verified row returns the stored
   `available`/`rejected` verdict with HTTP 200 (the only poll there is).
+- `POST /v1/in-flight/claims` — a job announces "I am about to compute this
+  sequence's MSA" **before** it starts. Body `sequence` or `seq_hash` (exactly
+  one) + `db_version`, optional `seq_length`, `requester`, `job_id`,
+  `expected_duration_seconds`. Always 200 (422 only for a malformed body):
+  returns the secret `in_flight_claim_id` (or `null` + a short `reason` when
+  the claim could not be recorded) and `others`, the other open claims for the
+  same sequence. Duplicates are allowed. See "In-flight claims".
+- `POST /v1/in-flight/claims/{id}/heartbeat` — optional liveness ping; extends
+  the claim's expiry, may set `status: "running"` /
+  `expected_duration_seconds`. Always 200; `active: false` for an unknown or
+  expired id.
+- `DELETE /v1/in-flight/claims/{id}` — release a claim (job decided to wait, or
+  failed). 204 always, also for an unknown id.
+- `GET /v1/admin/in-flight/claims[?seq_hash=&include_expired=true]`,
+  `DELETE /v1/admin/in-flight/claims/{id}` (204; 404 if unknown),
+  `POST /v1/admin/maintenance/prune-in-flight` (body `{"dry_run": bool}` →
+  `{dry_run, expired, deleted}`; cron, 15 min) — operator view of the claims
+  table with every column, and the physical delete of expired claims.
+- `GET /v1/stats` — public snapshot counts (entries, sequences, queries), no
+  auth.
 - `GET /.well-known/jwks.json` — public keys, mounted **only** while we
   self-sign (gone once the origin's OAuth2 issuer is used).
 - `GET|PUT /v1/admin/config` — hot-adjustable max upload size, token TTL, OSDF
-  namespace template, reap grace hours. Never returns/accepts API keys.
+  namespace template, reap grace hours, in-flight claim max age / heartbeat
+  timeout. Never returns/accepts API keys.
 - `GET|PUT /v1/admin/sources` — list / toggle `msa_sources.enabled`
   (query visibility; the community source's flag also gates job uploads).
 - `POST /v1/admin/maintenance/sweep-ingestions` — abandoned-upload sweeper
@@ -110,8 +131,61 @@ coarsened bump (≤1 write/day per hot entry). Upload-request refuses a
 instead of recomputing; once stale it's contributable again. Objects are
 immutable & uniquely named (`…/{seq_hash}/{source_slug}/{ingestion_id}.a3m`).
 
-All `/v1/*` require a static API key (`X-API-Key:` or `Authorization: Bearer`).
-`/v1/admin/*` requires the admin key.
+Auth is per route group. **Public, no credential:** `GET /healthz`,
+`GET /v1/stats`, `POST /v1/query` and `POST /v2/query` (anyone may read the
+cache). **Job credential:** `/v1/uploads/*` and `/v1/in-flight/*` take a static
+API key (`X-API-Key:` or `Authorization: Bearer`), or a WLCG bearer token once
+`JWT_PUBLIC_KEY_FILE` + `TRUSTED_ISSUERS` are configured. `/v1/admin/*`
+requires the admin key.
+
+### In-flight claims
+
+`/v1/query` only knows "cached" or "not cached"; a `pending` ingestion row
+appears only after the `.a3m` is finished. So a combinatoric run can launch the
+same multi-hour MSA many times over. An **in-flight claim** is a note a job
+posts *before* it starts computing; every query result then lists the open
+claims for that sequence, and the client makes the **wait-or-compute**
+decision itself:
+
+- each element of `results` in `/v1/query` and `/v2/query` carries
+  `in_flight: [...]` (empty when nobody is computing). `found` still means
+  cached hits only; v2 similarity matches carry no in-flight data.
+- an item is `{status, db_version, seq_length, expected_duration_seconds,
+  started_at, last_heartbeat_at, expires_at, age_seconds}` — enough to judge
+  "someone started 20 min ago and expects 2 h, on my `db_version`" against
+  "compute it myself". The server never blocks or deduplicates: two jobs may
+  both claim and both compute.
+
+Lifecycle: **claim** (`POST /v1/in-flight/claims`, `status: "claimed"`) →
+optional **heartbeat** (extends the expiry, can move it to `running`) → closed
+by the job's own **upload request** (add `"in_flight_claim_id": "<uuid>"` to
+the `POST /v1/uploads/request` body; the claim is deleted when that request
+succeeds or answers 409 `already_cached`), or **released** with `DELETE` when
+the job decides to wait or fails. Any other upload-request failure (oversize,
+`namespace_full`, token mint) leaves the claim in place while the job retries.
+
+Expiry: a claim that never heartbeats expires `IN_FLIGHT_MAX_AGE_HOURS` (24)
+after it started; each heartbeat instead sets the expiry to *now* +
+`IN_FLIGHT_HEARTBEAT_TIMEOUT_MINUTES` (60), so a job that starts heartbeating
+and then dies drops out within the hour. Expired claims vanish from every read
+at once; the prune cron deletes the rows.
+
+**Best effort, by design.** Claims are informational and must never cost a
+query, an upload or a job: in-flight SQL inside a query or upload request runs
+in its own savepoint under a 500 ms statement timeout
+(`IN_FLIGHT_STATEMENT_TIMEOUT_MS`), and on any failure the query simply
+returns `in_flight: []` and the upload proceeds. The claim endpoints
+soft-fail the same way (200 with a null id, `active: false`, 204), and an
+unknown or malformed `in_flight_claim_id` on an upload request is ignored.
+Clients must likewise treat any failure of these calls as non-fatal and carry
+on. The table is `UNLOGGED` (migration 0018): a Postgres crash empties it, at
+the price of some duplicate computation. `IN_FLIGHT_ENABLED=false` switches
+the whole feature off.
+
+**Privacy / ownership.** The claim id is a secret returned only by the claim
+POST; holding it is what authorises heartbeat, release and close-out, so jobs
+must not share it. Query results and `others` never contain an id, `requester`
+or `job_id` — those are visible only through the admin-key endpoints.
 
 ## Token issuance
 
@@ -198,7 +272,7 @@ curl -LsSf https://astral.sh/uv/install.sh | sh        # if needed
 docker compose up -d                                    # Postgres 16
 cp .env.example .env                                    # tweak as needed
 uv sync
-uv run alembic upgrade head                             # migrations 0001..0008
+uv run alembic upgrade head                             # migrations 0001..0018
 uv run uvicorn app.main:app --reload
 ```
 
@@ -233,7 +307,10 @@ See `.env.example`. Key vars: `DATABASE_URL`, `API_KEYS` (comma-separated set,
 rotation-friendly), `ADMIN_API_KEY`, `TOKEN_ISSUER_IMPL`, `OSDF_CLIENT_IMPL`,
 `MAX_UPLOAD_SIZE_BYTES`, `TOKEN_TTL_SECONDS` (1200), `OSDF_NAMESPACE_TEMPLATE`,
 `PELICAN_NAMESPACES_FILE` (the namespace registry YAML), `PELICAN_TOKEN_BINARY`,
-`REAP_GRACE_HOURS`, `ACCESS_BUMP_GRANULARITY_SECONDS`, and the
+`REAP_GRACE_HOURS`, `ACCESS_BUMP_GRANULARITY_SECONDS`, the `IN_FLIGHT_*`
+group (`IN_FLIGHT_ENABLED`, `IN_FLIGHT_MAX_AGE_HOURS` 24,
+`IN_FLIGHT_HEARTBEAT_TIMEOUT_MINUTES` 60, `IN_FLIGHT_STATEMENT_TIMEOUT_MS` 500;
+the two ages are also runtime-adjustable via `/v1/admin/config`), and the
 `SIMILARITY_*` group (`SIMILARITY_DB_MODE`, thresholds, `SIMILARITY_DB_ROOT`,
 `SIMILARITY_MMSEQS_*`, `SIMILARITY_MAX_CONCURRENT`, the two `*_BUILD_ENABLED`
 flags) documented in `.env.example`. Source enablement is not

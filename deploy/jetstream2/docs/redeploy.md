@@ -254,7 +254,7 @@ docker compose -f docker-compose.prod.yml ps                          # wait for
 ```bash
 docker compose -f docker-compose.prod.yml --profile tools run --rm migrate
 docker compose -f docker-compose.prod.yml --profile tools run --rm \
-  --entrypoint 'alembic current' migrate            # -> 0013 (head)
+  --entrypoint 'alembic current' migrate            # -> 0018 (head)
 ```
 
 `migrate` builds the app image, which downloads the pinned pelican release, so
@@ -313,7 +313,7 @@ union all select 'alembic',       max(version_num) from alembic_version;"
 
 `cache_entries` must be non-zero (a populated `msa_sequences` with an empty
 `msa_cache_entries` means every query returns `found:false`) and `alembic` must
-read `0013`.
+read `0018`.
 
 ## Phase 7 — API, DB console, edge
 
@@ -394,6 +394,11 @@ MAILTO=you@example.edu
 # (idempotent, lockfile-guarded; see "Abandoned-ingestion sweeper" below).
 */15 * * * * /opt/af3-cache/deploy/jetstream2/helpers/sweep_ingestions.sh >> /mnt/pgdata/backups/sweep_ingestions.log 2>&1
 
+# In-flight claim prune: deletes expired rows from msa_in_flight_claims. They
+# are already hidden from every read, so this is only the physical cleanup
+# (idempotent, lockfile-guarded; see "In-flight claims" below).
+*/15 * * * * /opt/af3-cache/deploy/jetstream2/helpers/prune_in_flight.sh >> /mnt/pgdata/backups/prune_in_flight.log 2>&1
+
 # Data-volume mount guard (see Phase 2 warning). Publishes af3cache_pgdata_mounted.
 */5 * * * *  /opt/af3-cache/deploy/jetstream2/helpers/volume_guard.sh
 
@@ -473,6 +478,92 @@ cancelled / not_scheduled, plus `af3cache_upload_verify_seconds` and
 `_inflight`), `af3cache_ingestion_sweep_total{outcome}`
 and the exporter's `af3cache_inflight_ingestions_count{age}` (alerts
 `af3-ingest-sweeper-stalled`, `af3-ingest-sweeper-errors`).
+
+### In-flight claims
+
+A job posts a claim (`POST /v1/in-flight/claims`) before it starts computing an
+MSA; query results list the open claims per sequence so other jobs can wait
+instead of recomputing; the claim is deleted when the job requests its upload.
+Rows live in `public.msa_in_flight_claims` (migration 0018). Not to be confused
+with the "in-flight *ingestions*" above (`pending`/`uploaded` rows of
+`msa_ingestions`, metric `af3cache_inflight_ingestions_count`) — different
+table, different metric (`af3cache_in_flight_claims_count`).
+
+Everything about it is best-effort: its SQL runs in a savepoint under a
+statement timeout inside queries and upload requests, and a failure there is
+logged and counted, never surfaced to the job.
+
+Two built-in limits, both constants in `app/services/in_flight_service.py`:
+after one failed or timed-out lookup the query path skips in-flight lookups for
+30 s (`LOOKUP_BREAKER_SECONDS`; logged once as "in-flight lookup disabled for
+30s"), so a locked or missing table costs one 500 ms timeout per window, not
+one per query; and at most 20 claims per sequence are returned, oldest first
+(`MAX_CLAIMS_PER_SEQUENCE`).
+
+Settings (`.env.api`; recreate `api` to apply):
+
+| Setting | Default | |
+|---|---|---|
+| `IN_FLIGHT_ENABLED` | `true` | the kill switch, see below |
+| `IN_FLIGHT_MAX_AGE_HOURS` | `24` | a claim that never heartbeats expires this long after it started |
+| `IN_FLIGHT_HEARTBEAT_TIMEOUT_MINUTES` | `60` | each heartbeat sets the expiry to now + this |
+| `IN_FLIGHT_STATEMENT_TIMEOUT_MS` | `500` | cap on any in-flight statement run inside a query / upload request |
+
+The two ages are also runtime-adjustable, no restart:
+`PUT /v1/admin/config {"in_flight_max_age_hours": 24, "in_flight_heartbeat_timeout_minutes": 60}`
+(an `app_settings` row overrides the env value). They apply to claims and
+heartbeats made afterwards; existing rows keep the `expires_at` they have.
+
+Look at / clean up claims (admin key; the only place the claim id, `requester`
+and `job_id` are visible):
+
+```bash
+ADM=$(grep '^ADMIN_API_KEY=' .env.api | cut -d= -f2)
+# open claims, full rows; add &seq_hash=<64-hex> to narrow to one sequence
+curl -sk "https://$H/v1/admin/in-flight/claims?include_expired=false" -H "X-API-Key: $ADM" | jq
+# also the expired ones still waiting for the prune
+curl -sk "https://$H/v1/admin/in-flight/claims?include_expired=true" -H "X-API-Key: $ADM" | jq
+# delete one claim (204; 404 if unknown) -- e.g. a job known to be dead
+curl -sk -X DELETE "https://$H/v1/admin/in-flight/claims/<claim-id>" -H "X-API-Key: $ADM" -o /dev/null -w '%{http_code}\n'
+# what the cron does: look first, then for real -> {"dry_run", "expired", "deleted"}
+curl -sk -X POST https://$H/v1/admin/maintenance/prune-in-flight -H "X-API-Key: $ADM" \
+     -H 'content-type: application/json' -d '{"dry_run": true}'
+curl -sk -X POST https://$H/v1/admin/maintenance/prune-in-flight -H "X-API-Key: $ADM" \
+     -H 'content-type: application/json' -d '{"dry_run": false}'
+PRUNE_DRY_RUN=1 helpers/prune_in_flight.sh        # the cron path, by hand
+```
+
+The claim id is a credential (it authorises heartbeat / release / close-out);
+do not paste ids from the admin list into tickets or chat. Application logs
+carry only its first 8 characters.
+
+**Kill switch.** `IN_FLIGHT_ENABLED=false` in `.env.api`, then
+`docker compose -f docker-compose.prod.yml -f docker-compose.api.yml up -d --no-build --force-recreate api`.
+Queries stop reading the table (`in_flight: []`), upload requests skip the
+close-out, and claim POSTs answer 200 with `in_flight_claim_id: null` + a
+`reason`, which clients treat as "carry on". No schema change, nothing to
+undo; the cron line can stay (it only deletes expired rows).
+
+**Postgres crash.** The table is `UNLOGGED`: after a crash or an immediate
+shutdown (not a clean restart) it comes back **empty** — by design, no WAL for
+rows that live minutes to hours. The cost is some duplicate computation until
+jobs re-claim; nothing needs repairing. Jobs still holding an id get
+`active: false` on heartbeat and their upload request ignores the unknown id.
+
+Check it is healthy (Prometheus / Grafana Explore):
+
+```
+af3cache_in_flight_claims_count                         # exporter gauge, by {status, state}
+sum(af3cache_in_flight_claims_count{state="expired"})   # ~0; stuck above 0 = prune cron not running
+rate(af3cache_in_flight_errors_total[5m])               # by {op}; should be 0 -- non-zero = swallowed failures
+sum by (event) (rate(af3cache_in_flight_claims_total[5m]))   # created / heartbeat / released / closed / pruned
+```
+
+`af3cache_in_flight_claims_count` is absent whenever the query returns no rows:
+normally because there are no claims at all, but also when the exporter cannot
+read the table (the Phase 10 grant + policy below). To tell the two apart,
+compare with the admin list above. Log:
+`/mnt/pgdata/backups/prune_in_flight.log`.
 
 ### Dead-man's switches (healthchecks.io)
 
@@ -561,8 +652,9 @@ Setup, once per instance:
    then fill in every `CHANGE_ME`.
 2. Create the read-only exporter role. **Two traps here:**
    - Role names starting with `pg_` are **reserved** by Postgres — use `af3_exporter`.
-   - RLS is enabled on `msa_cache_entries`, `msa_ingestions`, `msa_sources` and
-     `query_metrics`, and the existing policies only target the `anon` role. The
+   - RLS is enabled on `msa_cache_entries`, `msa_ingestions`, `msa_sources`,
+     `query_metrics` and `msa_in_flight_claims`, and the existing policies only
+     target the `anon` role (`msa_in_flight_claims` has no policy at all). The
      app's `af3` role is superuser with `BYPASSRLS` so it never noticed. A plain
      `GRANT SELECT` is **not enough** — the exporter reads **zero rows**, which
      makes `af3cache_entries_total` report 0, i.e. exactly the signature of the
@@ -575,16 +667,26 @@ Setup, once per instance:
    GRANT USAGE ON SCHEMA public TO af3_exporter;
    GRANT SELECT ON public.msa_cache_entries, public.msa_ingestions,
                    public.msa_sources, public.query_metrics,
-                   public.reclass_jobs TO af3_exporter;
+                   public.reclass_jobs, public.msa_in_flight_claims TO af3_exporter;
    CREATE POLICY exporter_read_cache_entries ON public.msa_cache_entries
      FOR SELECT TO af3_exporter USING (true);
-   -- ...repeat for msa_ingestions, msa_sources, query_metrics, reclass_jobs
+   -- ...repeat for msa_ingestions, msa_sources, query_metrics, reclass_jobs,
+   --    msa_in_flight_claims
    ```
    Every new RLS-enabled table the exporter reads needs BOTH lines again. When
    `reclass_jobs` (migration 0015) was added to an existing instance the pair was:
    ```sql
    GRANT SELECT ON public.reclass_jobs TO af3_exporter;
    CREATE POLICY exporter_read_reclass_jobs ON public.reclass_jobs
+     FOR SELECT TO af3_exporter USING (true);
+   ```
+   and for `msa_in_flight_claims` (migration 0018; the
+   `af3cache_in_flight_claims` query — without the pair the
+   `af3cache_in_flight_claims_count` series is simply absent). Run it after the
+   migration, before recreating the exporter:
+   ```sql
+   GRANT SELECT ON public.msa_in_flight_claims TO af3_exporter;
+   CREATE POLICY exporter_read_msa_in_flight_claims ON public.msa_in_flight_claims
      FOR SELECT TO af3_exporter USING (true);
    ```
    `monitoring/postgres_queries.yaml` is read once at exporter start: after
@@ -644,6 +746,9 @@ What it adds beyond the DB-shaped metrics from postgres-exporter:
 | `af3cache_similarity_stage_seconds{stage}` | where an ephemeral request spends its time (`dump`, `createdb`, `createindex`, `search`) — the number that decides `SIMILARITY_EPHEMERAL_INDEX` and the move to snapshot mode |
 | `af3cache_similarity_inflight` | pinned at `SIMILARITY_MAX_CONCURRENT` = a hung mmseqs (the queue timeout covers the wait, not the search) |
 | `af3cache_similarity_build_total{build_type,result}` | nightly/delta builds by outcome once snapshot mode is enabled |
+| `af3cache_in_flight_claims_total{event}` | in-flight claim traffic: `created` / `heartbeat` / `released` / `closed` / `pruned` — is the job client using claims, and do they end at an upload (`closed`) or by expiry (`pruned`) |
+| `af3cache_in_flight_errors_total{op}` | in-flight failures that were swallowed so the query / upload could proceed — the ONLY place they show, by design |
+| `af3cache_in_flight_claim_age_at_close_seconds` | histogram: how long a claim was open when its upload request closed it, i.e. real compute time per MSA |
 
 > **Label cardinality is load-bearing.** Requests are labelled by route TEMPLATE
 > (`/v1/uploads/{ingestion_id}/complete`), never the raw path — there are 423k+
@@ -779,7 +884,7 @@ disagree with this file, this file is right.
   Exosphere mounts the volume at `/media/volume/<name>` and `/mnt/pgdata` is a
   symlink to it. `restart_procedures.md`'s claim that `/mnt/pgdata` is
   "`/etc/fstab`-mounted" is likewise wrong.
-- **Alembic head** is `0013`, not `0008`.
+- **Alembic head** is `0018`, not `0008`.
 - **Code delivery**: `README-phase2.md` §1 documents an rsync from a Mac. That
   predates the git repo; use `git clone` / `git pull`.
 - **`osdf_namespace_template`**: the code default is

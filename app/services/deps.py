@@ -21,6 +21,7 @@ from app.db.base import get_sessionmaker
 from app.db.session import get_session
 from app.services.a3m_validator import A3mValidator
 from app.services.classifier import Classifier, build_classifier
+from app.services.in_flight_service import InFlightService
 from app.services.ingestion_service import IngestionService
 from app.services.ingestion_sweeper import IngestionSweeper
 from app.services.maintenance_service import MaintenanceService
@@ -114,6 +115,13 @@ def get_similarity_service(
     return SimilarityService(session, runtime)
 
 
+def get_in_flight_service(
+    session: AsyncSession = Depends(get_session),
+    settings_service: SettingsService = Depends(get_settings_service),
+) -> InFlightService:
+    return InFlightService(session, get_settings(), settings_service)
+
+
 def get_ingestion_service(
     session: AsyncSession = Depends(get_session),
     token_issuer: TokenIssuer = Depends(get_token_issuer),
@@ -124,6 +132,7 @@ def get_ingestion_service(
     classifier: Classifier = Depends(get_classifier),
     namespaces: NamespaceRegistry = Depends(get_namespace_registry),
     capacity: NamespaceCapacityGate = Depends(get_capacity_gate),
+    in_flight: InFlightService = Depends(get_in_flight_service),
 ) -> IngestionService:
     return IngestionService(
         session,
@@ -135,6 +144,7 @@ def get_ingestion_service(
         classifier,
         namespaces,
         capacity,
+        in_flight=in_flight,
     )
 
 

@@ -4,7 +4,8 @@ v1 (app/schemas/query.py) is untouched; these subclass it so the two stay
 diffable until v2 is merged back. Wire-format rules:
 
   * a v2 MISS is byte-identical to a v1 miss (`match_type` is omitted when
-    None, so `{"seq_hash", "found": false, "hits": []}` is all there is);
+    None, so `{"seq_hash", "found": false, "hits": [], "in_flight": []}` is
+    all there is);
   * a v2 EXACT hit gains exactly one key, `"match_type": "exact"`, and no
     `similarity` key on its hits;
   * a v2 SIMILAR result has `found: true`, `match_type: "similar"`, and every
@@ -21,6 +22,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+from app.schemas.in_flight import InFlightClaim
 from app.schemas.query import QueryHit, QueryRequest
 from app.services.similarity.models import SimilarityHit
 
@@ -72,6 +74,9 @@ class QuerySeqResultV2(BaseModel):
         default=None, exclude_if=lambda v: v is None
     )
     hits: list[QueryHitV2]
+    # Same as v1: open in-flight claims for the QUERY's own seq_hash (never
+    # for similarity neighbours). Always present, [] when none are known.
+    in_flight: list[InFlightClaim] = Field(default_factory=list)
 
 
 class QueryResponseV2(BaseModel):

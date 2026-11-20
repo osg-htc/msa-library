@@ -8,7 +8,7 @@ requirement, caching is a future optimization).
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import require_admin_key
@@ -25,14 +25,21 @@ from app.schemas.admin import (
     SweepIngestionsRequest,
     SweepIngestionsResponse,
 )
+from app.schemas.in_flight import (
+    AdminInFlightClaim,
+    PruneInFlightRequest,
+    PruneInFlightResponse,
+)
 from app.schemas.ingestion import UploadCompleteResponse
 from app.services.deps import (
     get_capacity_gate,
+    get_in_flight_service,
     get_ingestion_service,
     get_ingestion_sweeper,
     get_maintenance_service,
     get_settings_service,
 )
+from app.services.in_flight_service import InFlightService
 from app.services.ingestion_service import IngestionService
 from app.services.ingestion_sweeper import IngestionSweeper
 from app.services.maintenance_service import MaintenanceService
@@ -51,6 +58,8 @@ async def _current(svc: SettingsService) -> AdminConfig:
         token_ttl_seconds=eff.token_ttl_seconds,
         osdf_namespace_template=eff.osdf_namespace_template,
         reap_grace_hours=eff.reap_grace_hours,
+        in_flight_max_age_hours=eff.in_flight_max_age_hours,
+        in_flight_heartbeat_timeout_minutes=eff.in_flight_heartbeat_timeout_minutes,
     )
 
 
@@ -78,6 +87,16 @@ async def update_config(
         )
     if body.reap_grace_hours is not None:
         await svc.set("reap_grace_hours", str(body.reap_grace_hours), "admin")
+    if body.in_flight_max_age_hours is not None:
+        await svc.set(
+            "in_flight_max_age_hours", str(body.in_flight_max_age_hours), "admin"
+        )
+    if body.in_flight_heartbeat_timeout_minutes is not None:
+        await svc.set(
+            "in_flight_heartbeat_timeout_minutes",
+            str(body.in_flight_heartbeat_timeout_minutes),
+            "admin",
+        )
     return await _current(svc)
 
 
@@ -175,6 +194,42 @@ async def sweep_ingestions(
         budget_seconds=body.budget_seconds,
     )
     return SweepIngestionsResponse(**res.as_dict())
+
+
+@router.post("/maintenance/prune-in-flight", response_model=PruneInFlightResponse)
+async def prune_in_flight(
+    body: PruneInFlightRequest | None = None,
+    svc: InFlightService = Depends(get_in_flight_service),
+) -> PruneInFlightResponse:
+    """Delete in-flight claims past their expiry. Expired claims are already
+    hidden from every read, so this only reclaims rows. Idempotent; `dry_run`
+    reports the count without deleting. Driven every 15 min by
+    helpers/prune_in_flight.sh."""
+    return await svc.prune(dry_run=bool(body and body.dry_run))
+
+
+@router.get("/in-flight/claims", response_model=list[AdminInFlightClaim])
+async def list_in_flight_claims(
+    seq_hash: str | None = None,
+    include_expired: bool = False,
+    limit: int = Query(default=500, gt=0, le=5000),
+    svc: InFlightService = Depends(get_in_flight_service),
+) -> list[AdminInFlightClaim]:
+    """Full claim rows, including the id, requester and job_id that public
+    routes never show. Oldest first."""
+    return await svc.admin_list(
+        seq_hash=seq_hash, include_expired=include_expired, limit=limit
+    )
+
+
+@router.delete("/in-flight/claims/{claim_id}", status_code=204)
+async def delete_in_flight_claim(
+    claim_id: str,
+    svc: InFlightService = Depends(get_in_flight_service),
+) -> Response:
+    if not await svc.admin_delete(claim_id):
+        raise HTTPException(status_code=404, detail="unknown in-flight claim")
+    return Response(status_code=204)
 
 
 @router.post("/maintenance/reclassify")

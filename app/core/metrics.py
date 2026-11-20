@@ -254,6 +254,30 @@ SIMILARITY_BUILD_SECONDS = Histogram(
     buckets=(1, 5, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600),
 )
 
+# --- in-flight alignment claims ---------------------------------------------
+# Best-effort feature (app/services/in_flight_service.py). Open-claim COUNTS are
+# DB-shaped and come from postgres-exporter (af3cache_in_flight_claims_count);
+# these are the request-shaped facts.
+IN_FLIGHT_CLAIMS = Counter(
+    "af3cache_in_flight_claims_total",
+    "In-flight claim lifecycle events.",
+    ["event"],  # created | heartbeat | released | closed | pruned
+)
+# Any nonzero rate here means in-flight information is being dropped (the
+# query / upload it rode on still succeeded). op: lookup | claim | heartbeat
+# | release | close.
+IN_FLIGHT_ERRORS = Counter(
+    "af3cache_in_flight_errors_total",
+    "In-flight operations that failed or timed out and were skipped.",
+    ["op"],
+)
+# Claim start -> upload request: how long the alignment took to compute.
+IN_FLIGHT_CLOSE_AGE_SECONDS = Histogram(
+    "af3cache_in_flight_claim_age_at_close_seconds",
+    "Age of an in-flight claim when its upload request closed it.",
+    buckets=(60, 300, 900, 1800, 3600, 7200, 14400, 28800, 43200, 86400),
+)
+
 
 def _safe(fn):
     """Wrap a recorder so instrumentation can never raise into a request path."""
@@ -335,6 +359,22 @@ def record_ingestion_sweep(outcome: str, n: int = 1) -> None:
 @_safe
 def record_ingestion_sweep_run(seconds: float) -> None:
     INGESTION_SWEEP_RUN_SECONDS.observe(seconds)
+
+
+@_safe
+def record_in_flight(event: str, n: int = 1) -> None:
+    if n:
+        IN_FLIGHT_CLAIMS.labels(event=event).inc(n)
+
+
+@_safe
+def record_in_flight_error(op: str) -> None:
+    IN_FLIGHT_ERRORS.labels(op=op).inc()
+
+
+@_safe
+def record_in_flight_close_age(seconds: float) -> None:
+    IN_FLIGHT_CLOSE_AGE_SECONDS.observe(max(seconds, 0.0))
 
 
 @_safe

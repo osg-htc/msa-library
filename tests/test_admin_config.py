@@ -14,6 +14,8 @@ EXPECTED_FIELDS = {
     "token_ttl_seconds",
     "osdf_namespace_template",
     "reap_grace_hours",
+    "in_flight_max_age_hours",
+    "in_flight_heartbeat_timeout_minutes",
 }
 
 

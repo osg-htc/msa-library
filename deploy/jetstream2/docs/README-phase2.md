@@ -135,11 +135,87 @@ entry is queryable. A second `POST …/complete` returns `available` (that is
 how to poll). Browser: **https://<ip>.sslip.io/docs** (Swagger UI —
 explore/admin with the keys).
 
+Exercise the **in-flight claims** (a job saying "I am computing this one" —
+same job key as uploads; none of this touches pelican, so it behaves the same
+in simulation mode):
+
+```bash
+# claim -> the secret id + any OTHER open claims for the sequence
+curl -s https://$H/v1/in-flight/claims -H "X-API-Key: $JOBKEY" \
+  -H 'content-type: application/json' \
+  -d '{"sequence":"MKSIMSEQ","db_version":"uniref-2026-01","seq_length":8,
+       "requester":"me@example.edu","job_id":"12345.0",
+       "expected_duration_seconds":7200}'
+# -> {"in_flight_claim_id":"<uuid>","reason":null,"seq_hash":"<64-hex>",
+#     "db_version":"uniref-2026-01","status":"claimed","started_at":"…",
+#     "expires_at":"…","others":[]}
+#    ("seq_hash":"<64-hex>" may be sent instead of "sequence" — exactly one)
+#    in_flight_claim_id null + a "reason" = not recorded; carry on regardless
+CLAIM=<uuid>                        # keep it private: it IS the credential
+
+# anyone querying now sees the claim -- without id, requester or job_id
+curl -s https://$H/v1/query -H 'content-type: application/json' \
+  -d '{"sequence":"MKSIMSEQ"}'
+# -> {"results":[{"seq_hash":"…","found":false,"hits":[],"in_flight":[
+#      {"status":"claimed","db_version":"uniref-2026-01","seq_length":8,
+#       "expected_duration_seconds":7200,"started_at":"…",
+#       "last_heartbeat_at":null,"expires_at":"…","age_seconds":12}]}]}
+
+# heartbeat (optional; body optional) -> expiry becomes now + 60 min
+curl -s -X POST https://$H/v1/in-flight/claims/$CLAIM/heartbeat \
+  -H "X-API-Key: $JOBKEY" -H 'content-type: application/json' \
+  -d '{"status":"running","expected_duration_seconds":5400}'
+# -> {"active":true,"status":"running","expires_at":"…","last_heartbeat_at":"…"}
+#    unknown/expired id -> 200 {"active":false, …null…}: keep computing
+
+# close-out: the normal upload request, plus the claim id (deletes the claim)
+SHA=$(printf x | sha256sum | cut -d' ' -f1)
+curl -s https://$H/v1/uploads/request -H "X-API-Key: $JOBKEY" \
+  -H 'content-type: application/json' \
+  -d "{\"sequence\":\"MKSIMSEQ\",\"db_version\":\"uniref-2026-01\",\
+\"declared_size_bytes\":321,\"declared_sha256\":\"$SHA\",\
+\"in_flight_claim_id\":\"$CLAIM\"}"
+# -> the usual ingestion_id + osdf_uri + token; the claim is gone from /v1/query
+#    (also deleted on 409 already_cached; an unknown/invalid id is ignored)
+
+# OR release it without uploading (job decided to wait, or failed) -> 204 always
+curl -s -o /dev/null -w '%{http_code}\n' -X DELETE \
+  https://$H/v1/in-flight/claims/$CLAIM -H "X-API-Key: $JOBKEY"
+```
+
 ## 6. OSPool usage
 
 Jobs hit `https://<ip>.sslip.io/v1/query` and `/v1/uploads/*` with header
 `X-API-Key: <job key>`. The cert is normally trusted (Let's Encrypt) so no
 `--insecure` / custom CA on execute nodes.
+
+Recommended job flow with in-flight claims (`/v1/in-flight/*`, same header):
+
+1. **Query** the sequence. A cached hit for your `db_version` → use it, done.
+2. On a miss, look at `in_flight` in the result. If someone is already
+   computing your `db_version`, **decide wait vs compute** from `age_seconds`,
+   `expected_duration_seconds`, `last_heartbeat_at` and `expires_at`: waiting
+   means re-querying later (the claim disappears when the other job requests
+   its upload, and the hit appears shortly after, once that upload is
+   verified — expect a short gap with neither); computing anyway is always allowed — the
+   server never blocks a duplicate.
+3. About to compute: **claim** (`POST /v1/in-flight/claims`) and keep
+   `in_flight_claim_id` inside the job. Never log or share it — the id is what
+   authorises heartbeat, release and close-out. `others` in the answer is a
+   last look at anyone who claimed between your query and your claim.
+4. Optional **heartbeat loop** while computing, e.g. every 10–15 min. Without
+   one the claim lives 24 h from its start; once you heartbeat, the expiry is
+   60 min after the *latest* heartbeat, so do not start a loop you will not
+   keep up. `active: false` only means the claim is gone — keep computing.
+5. **Upload request** as before, with `"in_flight_claim_id"` added to the
+   body; that closes the claim. A job that gives up (or chose to wait after
+   claiming) should `DELETE` its claim instead; if it cannot, expiry cleans up.
+
+> **Every in-flight call is non-fatal.** Claims are informational and
+> best-effort: a timeout, a 5xx, a 401, a null `in_flight_claim_id`, an
+> `active: false` or a missing `in_flight` list must never fail or delay the
+> job. Use a short curl timeout, ignore the outcome and carry on to the
+> compute / upload exactly as if the feature did not exist.
 
 ## 7. Going live: real pelican token issuance + OSDF verify
 

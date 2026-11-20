@@ -18,7 +18,20 @@ _KEYS = (
     "token_ttl_seconds",
     "osdf_namespace_template",
     "reap_grace_hours",
+    "in_flight_max_age_hours",
+    "in_flight_heartbeat_timeout_minutes",
 )
+
+
+def _positive_int_or(raw: str | None, default: int) -> int:
+    """Lenient parse for the in-flight overrides. effective() runs on every
+    upload request, and in-flight tracking is best-effort: a bad hand-edited
+    app_settings row must fall back to the env value, never fail an upload."""
+    try:
+        v = int(raw) if raw is not None else default
+    except (TypeError, ValueError):
+        return default
+    return v if 0 < v <= 525_600 else default
 
 
 @dataclass(frozen=True)
@@ -27,6 +40,8 @@ class EffectiveSettings:
     token_ttl_seconds: int
     osdf_namespace_template: str
     reap_grace_hours: int
+    in_flight_max_age_hours: int
+    in_flight_heartbeat_timeout_minutes: int
 
 
 @dataclass(frozen=True)
@@ -61,6 +76,13 @@ class SettingsService:
                 "osdf_namespace_template", s.osdf_namespace_template
             ),
             reap_grace_hours=int(o.get("reap_grace_hours", s.reap_grace_hours)),
+            in_flight_max_age_hours=_positive_int_or(
+                o.get("in_flight_max_age_hours"), s.in_flight_max_age_hours
+            ),
+            in_flight_heartbeat_timeout_minutes=_positive_int_or(
+                o.get("in_flight_heartbeat_timeout_minutes"),
+                s.in_flight_heartbeat_timeout_minutes,
+            ),
         )
 
     async def list_sources(self) -> list[SourceRow]:

@@ -12,6 +12,7 @@ from app.api import (
     routes_admin,
     routes_classification_admin,
     routes_health,
+    routes_in_flight,
     routes_ingestion,
     routes_query,
     routes_query_v2,
@@ -25,6 +26,7 @@ api_router.include_router(routes_stats.router)  # public, no auth
 api_router.include_router(routes_query.router)
 api_router.include_router(routes_query_v2.router)  # public; v1 + similarity opt-in
 api_router.include_router(routes_ingestion.router)
+api_router.include_router(routes_in_flight.router)  # best-effort claims
 api_router.include_router(routes_admin.router)
 api_router.include_router(routes_similarity_admin.router)
 api_router.include_router(routes_classification_admin.router)

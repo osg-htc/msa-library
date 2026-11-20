@@ -151,3 +151,23 @@ af3cache_inflight_ingestions:
   metrics:
     - age:   { usage: "LABEL", description: "fresh (<30m) | over_30m | over_24h (25h+, sweeper should have expired)" }
     - count: { usage: "GAUGE", description: "in-flight ingestions in that age bucket" }
+
+# In-flight alignment claims (msa_in_flight_claims) by status and state, for
+# the expired-claim prune (helpers/prune_in_flight.sh, every 15 min). Expired
+# claims are hidden from every read and deleted by the prune, so
+# state="expired" should sit at ~0: a count that stays above zero means the
+# prune cron is not running (or the API is erroring). The exporter role needs
+# GRANT SELECT plus an RLS policy on this table (docs/redeploy.md) or it
+# silently reads zero rows and this metric is simply absent. Cheap: the table
+# only ever holds open claims plus up to 15 min of expired ones.
+af3cache_in_flight_claims:
+  query: >
+    select status,
+           case when expires_at > now() then 'open' else 'expired' end as state,
+           count(*) as count
+      from public.msa_in_flight_claims
+     group by 1, 2
+  metrics:
+    - status: { usage: "LABEL", description: "claimed | running" }
+    - state:  { usage: "LABEL", description: "open (expires_at in the future) | expired (awaiting the prune)" }
+    - count:  { usage: "GAUGE", description: "in-flight claims with that status and state" }

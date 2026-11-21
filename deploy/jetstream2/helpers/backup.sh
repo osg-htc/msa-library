@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Nightly pg_dump to the attached volume, 14-day rotation.
+# Nightly pg_dump to the application-backup volume, 14-day rotation.
 # Cron (crontab -e):
-#   15 4 * * * /opt/af3-cache/deploy/jetstream2/helpers/backup.sh >> /mnt/pgdata/backups/backup.log 2>&1
+#   15 4 * * * /opt/af3-cache/deploy/jetstream2/helpers/backup.sh >> /media/volume/application-backup/af3cache-daily/backup.log 2>&1
 #
-# NOTE: backups on the same volume only protect against logical errors. Also
-# take Jetstream2 volume snapshots and/or copy dumps off-VM for real DR.
+# Dumps go to a different volume than the Postgres data (BACKUP_DIR, default
+# /media/volume/application-backup/af3cache-daily). Writing them beside pgdata
+# filled the 20G data volume (2026-10-23) and would only have protected against
+# logical errors anyway. Also take Jetstream2 volume snapshots for real DR.
 set -euo pipefail
 
 # Dead-man's switch. Silence from this job is itself the alert: healthchecks.io
@@ -32,7 +34,11 @@ findmnt -no SOURCE,TARGET /mnt/pgdata >/dev/null 2>&1 || {
 [ -f /mnt/pgdata/.volume-ok ] || {
   echo "$(date -u +%FT%TZ) backup FATAL: volume sentinel /mnt/pgdata/.volume-ok missing" >&2; hc /fail; exit 1; }
 
-DEST=/mnt/pgdata/backups
+DEST="${BACKUP_DIR:-/media/volume/application-backup/af3cache-daily}"
+# Fail closed if the backup volume is not mounted: mkdir on an unmounted path
+# would silently fill the root disk instead.
+findmnt -no TARGET "$(dirname "$DEST")" >/dev/null 2>&1 || {
+  echo "$(date -u +%FT%TZ) backup FATAL: $(dirname "$DEST") is not a mountpoint" >&2; hc /fail; exit 1; }
 mkdir -p "$DEST"
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 
@@ -42,8 +48,13 @@ STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 OUT="$DEST/af3cache_${STAMP}.sql.gz"
 trap 'rm -f "$OUT.partial"' EXIT
 
+# msa_in_flight_claims: schema is dumped, rows are not. They are short-lived,
+# best-effort claims whose ids are credentials (plus requester / job_id), and a
+# restore should not resurrect stale ones. A pattern that matches no table
+# (before migration 0018) is not an error.
 docker compose -f docker-compose.prod.yml exec -T db \
   pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --no-owner --no-privileges \
+    --exclude-table-data=public.msa_in_flight_claims \
   | gzip > "$OUT.partial"
 
 # Sanity floor: a real dump is hundreds of MB; anything tiny means an empty

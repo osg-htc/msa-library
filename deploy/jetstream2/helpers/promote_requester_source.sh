@@ -1,18 +1,21 @@
 #!/usr/bin/env bash
 # promote_requester_source.sh — nightly safety net: re-source cache entries
-# from 'Community Contributed - Cached' to whichever msa_sources row lists the
-# contributing requester in its authorized_requesters (SQL LIKE patterns,
-# e.g. OSG-Generated: {damorales4%, daniel.morales.1@ap40.uw.osg-htc.org}).
+# from 'Community Contributed - Cached' to the source named by the
+# contributing ingestion's msa_ingestions.publish_source, when that names an
+# existing, enabled msa_sources row (e.g. OSG-Generated).
 #
-# Why: those requesters' uploads are OSPool/CHTC-generated MSAs that arrive
-# through the community upload pipeline. Since migration 0017 a DB trigger
-# applies the same mapping at publish time, so a normal run of this script
-# promotes nothing; it exists for the one-off backfill of pre-trigger rows and
-# as a catch-all. The OSG-Generated source has no idle TTL, so promoting also
-# makes entries permanent. Only rows whose CURRENT source is FROM_SOURCE are
-# touched. To change who is authorized, edit the column, not this script:
-#   update msa_sources set authorized_requesters = array['a@b', 'c%']
-#    where name = 'OSG-Generated';
+# Why: uploads from callers whose VERIFIED identity/group membership entitles
+# them to another source (OSPool/CHTC-generated MSAs) arrive through the
+# community upload pipeline; the API records the target in publish_source at
+# upload-request time. A DB trigger (migrations 0017/0018) applies it at
+# publish time, so a normal run of this script promotes nothing; it exists as
+# a catch-all (e.g. the target source was disabled at publish time). The
+# OSG-Generated source has no idle TTL, so promoting also makes entries
+# permanent. Only rows whose CURRENT source is FROM_SOURCE are touched, and
+# only when their ingestion has publish_source set. Who is authorized is
+# decided by the API's auth configuration, not here: since 0018 the
+# self-declared requester name and msa_sources.authorized_requesters are no
+# longer consulted (the column is retired and empty).
 #
 # Runs promote_requester_source.sql (same directory) in one transaction. Rows
 # that would collide with an existing target-source entry (a re-upload of an
@@ -60,6 +63,6 @@ n_promoted="${n_promoted:-0}"; n_skipped="${n_skipped:-0}"
 # nothing to do -> quiet exit (cron stays silent, log stays clean)
 [ "$n_promoted" -eq 0 ] && [ "$n_skipped" -eq 0 ] && exit 0
 
-msg="promoted ${n_promoted} entries from ${FROM_SOURCE} (per msa_sources.authorized_requesters)"
+msg="promoted ${n_promoted} entries from ${FROM_SOURCE} (per msa_ingestions.publish_source)"
 [ "$n_skipped" -gt 0 ] && msg="${msg}; skipped ${n_skipped} (already have a promoted sibling; cache_entry ids ${skipped_ids})"
 printf '%s %s\n' "$(ts)" "$msg"

@@ -95,6 +95,9 @@ class MetricsMiddleware:
                     template,
                     status,
                     time.perf_counter() - start,
+                    # set by app/auth/device_route.py (literal, to keep this
+                    # module import-free of the auth package)
+                    observe_duration=not scope.get("af3cache.device_flow"),
                 )
             except Exception:  # noqa: BLE001 - metrics must never break a request
                 log.warning("metrics: middleware record failed", exc_info=True)

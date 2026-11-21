@@ -21,6 +21,8 @@ from fastapi import APIRouter, Depends
 from sqlalchemy import text
 
 from app.api.routes_query import _QUERY_METRIC_BUMP_SQL
+from app.auth.access import AccessNotice
+from app.auth.device_route import PolicyRoute
 from app.core.metrics import QUERY_INFLIGHT, record_query
 from app.schemas.query_v2 import (
     QueryHitV2,
@@ -34,8 +36,8 @@ from app.services.sequence_service import LookupRow, SequenceService
 from app.services.similarity import SimilarityServiceBase
 
 log = logging.getLogger("af3cache.query")
-# Public read — no auth, same as /v1/query.
-router = APIRouter(prefix="/v2", tags=["query"])
+# Access is set in auth.yaml (members only once enforced).
+router = APIRouter(prefix="/v2", tags=["query"], route_class=PolicyRoute)
 
 
 def _hit_from_row(r: LookupRow, similarity: SimilarityStats | None = None) -> QueryHitV2:
@@ -59,6 +61,7 @@ def _hit_from_row(r: LookupRow, similarity: SimilarityStats | None = None) -> Qu
 @router.post("/query", response_model=QueryResponseV2)
 async def query_v2(
     req: QueryRequestV2,
+    notice: AccessNotice,
     svc: SequenceService = Depends(get_sequence_service),
     similarity: SimilarityServiceBase = Depends(get_similarity_service),
 ) -> QueryResponseV2:
@@ -129,7 +132,8 @@ async def query_v2(
                     hits=grouped[h],
                 )
                 for h in order
-            ]
+            ],
+            notice=notice,
         )
     finally:
         QUERY_INFLIGHT.dec()

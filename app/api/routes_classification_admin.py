@@ -23,8 +23,8 @@ from fastapi import APIRouter, Depends, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.auth.device_route import PolicyRoute
 from app.core.config import Settings, get_settings
-from app.core.security import require_admin_key
 from app.db.session import get_session
 from app.schemas.admin import (
     ReclassJobCreate,
@@ -48,7 +48,7 @@ from app.services.reclass_pipeline import (
 router = APIRouter(
     prefix="/v1/admin/classification",
     tags=["admin"],
-    dependencies=[Depends(require_admin_key)],
+    route_class=PolicyRoute,
 )
 
 

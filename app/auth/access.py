@@ -1,0 +1,706 @@
+"""The one app-wide access dependency.
+
+`enforce_access` is attached to the FastAPI app itself, so it runs for every
+route. It looks up the route's entry in auth.yaml, works out who is calling,
+picks the first tier the caller satisfies, applies that tier's limits, and
+leaves the resulting `Principal` on `request.state.principal` for handlers
+(`CurrentPrincipal`).
+
+Three modes, all from auth.yaml:
+
+  enabled: false       Exactly the pre-OIDC behaviour: /v1/uploads/* needs an
+                       API key, /v1/admin/* the admin key, everything else is
+                       open. No token is ever looked up.
+  enforcement: monitor The same key gates still hold on uploads/admin, and a
+                       CILogon token that satisfies the tier is accepted too.
+                       Everything else the policy would refuse or limit is
+                       counted and logged, never applied.
+  enforcement: enforce The policy applies.
+
+Credential order when a request carries more than one: a CILogon bearer token
+is tried first (it carries a verified identity); if it does not get the caller
+in and a valid key is also present, the key is tried.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import logging
+import math
+import time
+from collections.abc import AsyncIterator, Callable, Iterable
+from dataclasses import dataclass, field
+from typing import Annotated, Any
+
+import httpx
+from fastapi import Depends, FastAPI, HTTPException, Request, Response, Security, status
+from fastapi.routing import APIRoute
+from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
+
+from app.auth.groups import resolve_groups
+from app.auth.limits import ConcurrencyLimiter, RateLimiter, ip_key
+from app.auth.oidc import OidcClient
+from app.auth.principal import (
+    ADMIN_KEY,
+    ANONYMOUS,
+    ANONYMOUS_PRINCIPAL,
+    API_KEY,
+    BEARER,
+    DEVICE,
+    Principal,
+    derive_requester,
+)
+from app.auth.token_cache import TokenCache, TokenState
+from app.core.auth_config import AuthConfig, ResolvedEnrollment, RouteEntry, Tier
+from app.core.config import Settings, get_settings
+from app.core.errors import (
+    AppError,
+    Forbidden,
+    IdpUnavailable,
+    RateLimited,
+    Unauthenticated,
+)
+from app.core.metrics import (
+    record_access_tier,
+    record_auth,
+    record_concurrency_reject,
+    record_rate_limit,
+)
+
+log = logging.getLogger("af3cache.auth")
+
+# OpenAPI security schemes: Swagger /docs gets an "Authorize" button for both.
+# auto_error=False: this module produces its own 401s.
+_bearer_scheme = HTTPBearer(
+    auto_error=False,
+    description="CILogon access token (opaque). OSPool jobs read it from "
+                "$_CONDOR_CREDS/<service>.use.",
+)
+_api_key_scheme = APIKeyHeader(
+    name="X-API-Key", auto_error=False,
+    description="Legacy static key, accepted while a tier lists api_key / admin_key.",
+)
+
+# What "today's behaviour" means, by route-template prefix. Used verbatim when
+# auth.yaml says `enabled: false`, and as the floor in monitor mode.
+LEGACY_GATES: tuple[tuple[str, str], ...] = (
+    ("/v1/uploads/", API_KEY),
+    ("/v1/admin/", ADMIN_KEY),
+)
+
+_REMEDY_401 = (
+    "Send a current CILogon access token as 'Authorization: Bearer <token>'. "
+    "Jobs: re-read the token file in $_CONDOR_CREDS and retry."
+)
+
+
+def legacy_gate(route_path: str) -> str | None:
+    for prefix, kind in LEGACY_GATES:
+        if route_path.startswith(prefix):
+            return kind
+    return None
+
+
+class DeviceFlowRequired(Exception):
+    """Raised by `enforce_access` when a token-less request should be offered
+    a device login. Caught by PolicyRoute (app/auth/device_route.py), which
+    owns the held connection; never reaches a client as-is."""
+
+    def __init__(self, entry: RouteEntry, route_path: str):
+        super().__init__("device login required")
+        self.entry = entry
+        self.route_path = route_path
+
+
+@dataclass
+class DeviceFlowState:
+    """Counters for held device-login connections (caps in auth.yaml)."""
+
+    pending_total: int = 0
+    pending_per_ip: dict[str, int] = field(default_factory=dict)
+
+    def add(self, ip: str) -> None:
+        self.pending_total += 1
+        self.pending_per_ip[ip] = self.pending_per_ip.get(ip, 0) + 1
+
+    def remove(self, ip: str) -> None:
+        self.pending_total = max(0, self.pending_total - 1)
+        n = self.pending_per_ip.get(ip, 0) - 1
+        if n > 0:
+            self.pending_per_ip[ip] = n
+        else:
+            self.pending_per_ip.pop(ip, None)
+
+
+class AuthRuntime:
+    """Process-singleton holding the loaded policy and all in-memory auth
+    state (token cache, limiters, pending device logins). Lives on
+    `app.state.auth`; one uvicorn process, so plain in-memory state is right
+    (same assumption as app/core/metrics.py). Everything resets on restart."""
+
+    def __init__(
+        self,
+        config: AuthConfig,
+        *,
+        http: httpx.AsyncClient | None = None,
+        clock: Callable[[], float] = time.time,
+        monotonic: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Any] | None = None,
+    ) -> None:
+        self.config = config
+        self._owns_http = http is None
+        self.http = http or httpx.AsyncClient()
+        self.oidc = OidcClient(config.issuer, self.http)
+        self.tokens = TokenCache(config.issuer, self.oidc, clock=clock)
+        self.rate = RateLimiter(clock=monotonic)
+        self.concurrency = ConcurrencyLimiter()
+        self.device = DeviceFlowState()
+        self.device_starts = RateLimiter(clock=monotonic)
+        self.monotonic = monotonic
+        self.sleep = sleep
+        self.bound: dict[tuple[str, str], RouteEntry] = {}
+
+    def bind(self, app: FastAPI) -> None:
+        """Resolve every API route to its auth.yaml entry. Raises
+        AuthConfigError for an uncovered route or a dead entry."""
+        self.bound = self.config.bind_routes(_api_routes(app))
+
+    def entry_for(self, request: Request) -> tuple[RouteEntry | None, str]:
+        route = request.scope.get("route")
+        path = getattr(route, "path", None) or ""
+        return self.bound.get((path, request.method.upper())), path
+
+    async def aclose(self) -> None:
+        if self._owns_http:
+            await self.http.aclose()
+
+
+def _api_routes(app: FastAPI) -> Iterable[tuple[str, set[str]]]:
+    # Only APIRoutes: FastAPI's own /docs, /redoc and /openapi.json are plain
+    # Starlette routes, carry no data, and are not subject to the policy.
+    return [(r.path, set(r.methods or ())) for r in app.routes if isinstance(r, APIRoute)]
+
+
+def get_auth_runtime(request: Request) -> AuthRuntime:
+    return request.app.state.auth
+
+
+# --- credentials ----------------------------------------------------------------
+
+
+def _fingerprint(key: str) -> str:
+    return hashlib.sha256(key.encode()).hexdigest()[:12]
+
+
+def _key_kinds(candidate: str, settings: Settings) -> frozenset[str]:
+    """Which static keys the candidate equals. Constant-time over the whole
+    set (no early exit). The admin key may also be a job key (ADMIN_API_KEY
+    unset falls back to one), so this is a set."""
+    kinds: set[str] = set()
+    # Compared as bytes: compare_digest refuses non-ASCII str, and a header
+    # value is caller-controlled.
+    cand = candidate.encode("utf-8", "surrogatepass")
+    for key in settings.api_key_set:
+        if hmac.compare_digest(cand, key.encode()):
+            kinds.add(API_KEY)
+    if hmac.compare_digest(cand, settings.admin_key.encode()):
+        kinds.add(ADMIN_KEY)
+    return frozenset(kinds)
+
+
+def _key_principal(kinds: frozenset[str], key: str, wanted: str | None = None) -> Principal:
+    method = wanted if wanted in kinds else (ADMIN_KEY if ADMIN_KEY in kinds else API_KEY)
+    return Principal(method=method, key_fingerprint=_fingerprint(key))
+
+
+def _oidc_principal(
+    config: AuthConfig, method: str, claims: dict, *, stale: bool = False
+) -> Principal:
+    return Principal(
+        method=method,
+        issuer=claims.get("iss") if isinstance(claims.get("iss"), str) else config.issuer.issuer,
+        sub=claims.get("sub"),
+        claims=claims,
+        groups=resolve_groups(config.groups, claims),
+        requester=derive_requester(claims, config.issuer.requester_claims),
+        stale=stale,
+    )
+
+
+# --- tier selection -------------------------------------------------------------
+
+
+def _tier_admits(tier: Tier, principal: Principal, kinds: frozenset[str]) -> bool:
+    """Does this (non-anonymous) tier admit the caller, ignoring staleness?"""
+    if principal.method in (API_KEY, ADMIN_KEY):
+        # Keys carry no claims: a key satisfies any tier that lists its type.
+        return any(k in tier.credentials for k in kinds)
+    if principal.method not in tier.credentials:
+        return False
+    if tier.who == "authenticated":
+        return True
+    return any(g in principal.groups for g in tier.group_names)
+
+
+@dataclass(frozen=True)
+class _Selection:
+    tier: int | None  # index, or None if no tier admits the caller
+    stale_blocked: bool = False  # a tier would admit, but refuses stale claims
+
+
+def select_tier(entry: RouteEntry, principal: Principal, kinds: frozenset[str]) -> _Selection:
+    stale_blocked = False
+    for i, tier in enumerate(entry.tiers):
+        if tier.is_anonymous:
+            # Matches every caller. If a membership tier above was only
+            # blocked by stale claims, that is an outage, not "not a member".
+            return _Selection(None if stale_blocked else i, stale_blocked)
+        if not _tier_admits(tier, principal, kinds):
+            continue
+        if principal.stale and tier.stale_claims != "allow":
+            stale_blocked = True
+            continue
+        return _Selection(i)
+    return _Selection(None, stale_blocked)
+
+
+# --- outcomes -------------------------------------------------------------------
+
+
+def _unauthenticated(message: str) -> Unauthenticated:
+    return Unauthenticated(
+        message,
+        extra={"remedy": _REMEDY_401},
+        headers={"WWW-Authenticate": 'Bearer error="invalid_token"'},
+    )
+
+
+def _idp_unavailable() -> IdpUnavailable:
+    return IdpUnavailable(
+        "The identity provider is unreachable, so the token could not be "
+        "verified. This is not a problem with the token; retry shortly.",
+        headers={"Retry-After": "30"},
+    )
+
+
+def _forbidden(
+    config: AuthConfig, entry: RouteEntry, principal: Principal, route_path: str
+) -> Forbidden:
+    flow = config.forbidden_enrollment(entry, principal.groups, route_path)
+    extra: dict[str, Any] = {}
+    message = "Authenticated, but not authorized for this route."
+    if flow is not None:
+        extra["enrollment"] = flow.as_dict()
+        message = f"{message} {flow.message} {flow.url}"
+    return Forbidden(message, extra=extra)
+
+
+@dataclass
+class _Decision:
+    principal: Principal
+    kinds: frozenset[str] = frozenset()
+
+
+async def _decide(
+    request: Request,
+    runtime: AuthRuntime,
+    entry: RouteEntry,
+    route_path: str,
+    token: str | None,
+    api_key: str | None,
+    settings: Settings,
+) -> _Decision:
+    """The enforce-mode decision. Returns the admitted principal (tier set) or
+    raises Unauthenticated / Forbidden / IdpUnavailable / DeviceFlowRequired.
+    Limits are applied by the caller."""
+    config = runtime.config
+    anon = entry.anonymous_tier
+
+    def as_anonymous(p: Principal = ANONYMOUS_PRINCIPAL) -> _Decision:
+        return _Decision(_with(p, tier=anon))
+
+    # A completed device login (set by PolicyRoute for the re-invocation).
+    device_claims = getattr(request.state, "device_claims", None)
+    if device_claims is not None:
+        principal = _oidc_principal(config, DEVICE, device_claims)
+        sel = select_tier(entry, principal, frozenset())
+        if sel.tier is None:
+            record_auth(DEVICE, "forbidden")
+            raise _forbidden(config, entry, principal, route_path)
+        record_auth(DEVICE, "ok")
+        return _Decision(_with(principal, tier=sel.tier))
+
+    # Static keys: X-API-Key, or (as before) a key sent as a bearer value.
+    # A bearer value that IS one of our keys is always treated as that key
+    # and never looked up: a lookup would send the key to the identity
+    # provider.
+    key = api_key
+    kinds: frozenset[str] = frozenset()
+    if key:
+        kinds = _key_kinds(key, settings)
+    if token:
+        token_kinds = _key_kinds(token, settings)
+        if token_kinds:
+            if not kinds:
+                key = token
+            kinds, token = kinds | token_kinds, None
+
+    pending_error: AppError | None = None
+    if token:
+        result = await runtime.tokens.lookup(token)
+        if result.state in (TokenState.VALID, TokenState.STALE):
+            principal = _oidc_principal(
+                config, BEARER, dict(result.claims or {}),
+                stale=result.state is TokenState.STALE,
+            )
+            sel = select_tier(entry, principal, frozenset())
+            if sel.tier is not None:
+                record_auth(BEARER, "ok")
+                return _Decision(_with(principal, tier=sel.tier))
+            if sel.stale_blocked:
+                record_auth(BEARER, "idp_unavailable")
+                pending_error = _on_idp_unavailable(entry)
+                if pending_error is None and not kinds:
+                    return as_anonymous(principal)
+            else:
+                record_auth(BEARER, "forbidden")
+                log.info(
+                    "auth: forbidden route=%s sub=%s requester=%s groups=%s",
+                    route_path, principal.sub, principal.requester,
+                    ",".join(sorted(principal.groups)) or "-",
+                )
+                pending_error = _forbidden(config, entry, principal, route_path)
+        elif result.state is TokenState.UNAVAILABLE:
+            record_auth(BEARER, "idp_unavailable")
+            pending_error = _on_idp_unavailable(entry)
+            if pending_error is None and not kinds:
+                return as_anonymous()
+        else:
+            record_auth(BEARER, "rejected")
+            pending_error = _unauthenticated(
+                f"The access token was not accepted ({result.reason or 'rejected'})."
+            )
+
+    if key:
+        if kinds:
+            principal = _key_principal(kinds, key)
+            sel = select_tier(entry, principal, kinds)
+            if sel.tier is not None and not entry.tiers[sel.tier].is_anonymous:
+                wanted = next(
+                    (k for k in entry.tiers[sel.tier].credentials if k in kinds), None
+                )
+                record_auth(wanted or principal.method, "ok")
+                return _Decision(
+                    _with(_key_principal(kinds, key, wanted), tier=sel.tier), kinds
+                )
+            if pending_error is None:
+                record_auth(principal.method, "forbidden")
+                if sel.tier is not None:
+                    # Valid key, route does not accept keys, but has an
+                    # anonymous tier: serve as anonymous.
+                    return as_anonymous()
+                pending_error = Forbidden(
+                    "This route does not accept this API key; "
+                    "authenticate with a CILogon token instead."
+                )
+        elif pending_error is None:
+            record_auth(API_KEY, "rejected")
+            log.warning(
+                "auth: rejected route=%s credential matched no configured key "
+                "(sha256=%s… len=%d)", route_path, _fingerprint(key), len(key),
+            )
+            pending_error = Unauthenticated(
+                "invalid API key",
+                headers={"WWW-Authenticate": 'Bearer error="invalid_token"'},
+            )
+
+    if pending_error is not None:
+        raise pending_error
+
+    # An Authorization header that carries no usable bearer token (empty
+    # value, another scheme) is a broken credential, not "no credential": a
+    # job whose token file is empty must get a 401 it can act on, not a held
+    # login prompt or a quiet downgrade to anonymous.
+    if not token and not key and request.headers.get("authorization") is not None:
+        record_auth(BEARER, "rejected")
+        raise _unauthenticated(
+            "The Authorization header carries no bearer token "
+            "(expected 'Authorization: Bearer <token>')."
+        )
+
+    # No credential at all.
+    mode = _auth_override(request)
+    wants_device = mode == "device" and entry.accepts(DEVICE)
+    if wants_device or (entry.on_no_credential == "device_flow" and mode != "none"):
+        raise DeviceFlowRequired(entry, route_path)
+    if entry.on_no_credential == "anonymous" and anon is not None:
+        return as_anonymous()
+    record_auth("none", "rejected")
+    raise Unauthenticated(
+        "Authentication required.",
+        extra={"remedy": _REMEDY_401},
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+def _on_idp_unavailable(entry: RouteEntry) -> AppError | None:
+    """The route's configured answer when a token cannot be verified. None
+    means "serve through the anonymous tier"."""
+    if entry.on_idp_unavailable == "anonymous":
+        return None
+    if entry.on_idp_unavailable == "401":
+        return _unauthenticated(
+            "The access token could not be verified (identity provider unreachable)."
+        )
+    return _idp_unavailable()
+
+
+def _auth_override(request: Request) -> str | None:
+    """Per-request `?auth=device|none` (or header X-AF3-Auth)."""
+    v = request.query_params.get("auth") or request.headers.get("x-af3-auth")
+    v = (v or "").strip().lower()
+    return v if v in ("device", "none") else None
+
+
+def _with(p: Principal, **changes: Any) -> Principal:
+    from dataclasses import replace
+
+    return replace(p, **changes)
+
+
+# --- limits ---------------------------------------------------------------------
+
+
+def _limit_key(entry: RouteEntry, tier_index: int, kind: str, principal: Principal,
+               request: Request) -> str:
+    who = (
+        principal.identity if kind == "identity" else None
+    ) or ip_key(request.client.host if request.client else None)
+    return f"{entry.match.path}|{tier_index}|{who}"
+
+
+def _notice(hint: ResolvedEnrollment | None) -> dict[str, str] | None:
+    return None if hint is None else {"message": hint.message, "url": hint.url}
+
+
+def _apply_limits(
+    request: Request,
+    response: Response,
+    runtime: AuthRuntime,
+    entry: RouteEntry,
+    route_path: str,
+    principal: Principal,
+    *,
+    monitor: bool,
+) -> str | None:
+    """Rate limit, then concurrency cap. Returns the concurrency key that was
+    acquired (the caller releases it), or None. In monitor mode nothing is
+    refused; what would have been is counted."""
+    assert principal.tier is not None
+    tier = entry.tiers[principal.tier]
+    hint = runtime.config.anonymous_hint(entry, route_path) if tier.is_anonymous else None
+
+    if tier.rate_limit is not None:
+        rl = tier.rate_limit
+        d = runtime.rate.check(
+            _limit_key(entry, principal.tier, rl.key, principal, request),
+            rl.per_minute, rl.burst,
+        )
+        if d.allowed:
+            record_rate_limit(route_path, principal.tier, "allowed")
+            if not monitor:
+                response.headers["X-RateLimit-Remaining"] = str(d.remaining)
+        elif monitor:
+            record_rate_limit(route_path, principal.tier, "would_limit")
+        else:
+            record_rate_limit(route_path, principal.tier, "limited")
+            retry = max(1, math.ceil(d.retry_after))
+            extra: dict[str, Any] = {"retry_after": retry}
+            message = f"Rate limit reached; retry in {retry} s."
+            if hint is not None:
+                extra["notice"] = _notice(hint)
+                message = f"Anonymous rate limit reached; retry in {retry} s."
+            raise RateLimited(message, extra=extra, headers={"Retry-After": str(retry)})
+
+    if hint is not None and not monitor:
+        # Non-blocking pointer for anonymous-tier answers: headers here, and
+        # the same object as `notice` in the JSON body (see access_notice).
+        # Set BEFORE the concurrency slot is taken, so nothing that can fail
+        # sits between acquiring the slot and handing it to the caller.
+        response.headers["X-Access-Hint"] = hint.message
+        response.headers["X-Access-Hint-Url"] = hint.url
+        request.state.access_notice = _notice(hint)
+
+    held: str | None = None
+    if tier.concurrency is not None:
+        c = tier.concurrency
+        key = _limit_key(entry, principal.tier, c.key, principal, request)
+        if runtime.concurrency.acquire(key, c.max_in_flight):
+            held = key
+        else:
+            record_concurrency_reject(route_path, principal.tier)
+            if not monitor:
+                raise RateLimited(
+                    f"Too many requests in flight (limit {c.max_in_flight}); retry shortly.",
+                    extra={"retry_after": 1},
+                    headers={"Retry-After": "1"},
+                )
+
+    return held
+
+
+# --- legacy (enabled: false, and the monitor-mode floor) --------------------------
+
+
+def _legacy_candidate(token: str | None, api_key: str | None) -> str | None:
+    return api_key or token
+
+
+def _legacy_check(gate: str, candidate: str | None, settings: Settings) -> Principal:
+    """The pre-OIDC key gates, with their original 401 bodies."""
+    if gate == ADMIN_KEY:
+        if not candidate or ADMIN_KEY not in _key_kinds(candidate, settings):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid or missing admin key"
+            )
+        return Principal(method=ADMIN_KEY, key_fingerprint=_fingerprint(candidate))
+    if not candidate:
+        log.warning("upload rejected: no credential presented")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="missing upload credential"
+        )
+    if API_KEY not in _key_kinds(candidate, settings):
+        # Fingerprint, never the key: enough to tell "same wrong value every
+        # time" from garbage, and to compare against what the job holds.
+        log.warning(
+            "upload rejected: credential matched no configured key (sha256=%s… len=%d)",
+            _fingerprint(candidate), len(candidate),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid or missing API key"
+        )
+    return Principal(method=API_KEY, key_fingerprint=_fingerprint(candidate))
+
+
+# --- the dependency -------------------------------------------------------------
+
+
+async def enforce_access(
+    request: Request,
+    response: Response,
+    bearer: Annotated[HTTPAuthorizationCredentials | None, Security(_bearer_scheme)] = None,
+    x_api_key: Annotated[str | None, Security(_api_key_scheme)] = None,
+    settings: Annotated[Settings, Depends(get_settings)] = None,  # type: ignore[assignment]
+) -> AsyncIterator[None]:
+    runtime: AuthRuntime = request.app.state.auth
+    config = runtime.config
+    entry, route_path = runtime.entry_for(request)
+    token = bearer.credentials.strip() if bearer and bearer.credentials else None
+    api_key = x_api_key.strip() if x_api_key else None
+
+    if entry is None:
+        # Every APIRoute is bound at startup, so this is a route registered
+        # afterwards. Fail closed.
+        log.error("auth: no policy bound for %s %s", request.method, route_path)
+        raise Forbidden("This route has no access policy.")
+
+    gate = legacy_gate(route_path)
+
+    if entry.public and (config.enabled and not (config.monitor and gate)):
+        request.state.principal = ANONYMOUS_PRINCIPAL
+        yield
+        return
+
+    if not config.enabled:
+        principal = (
+            _legacy_check(gate, _legacy_candidate(token, api_key), settings)
+            if gate else ANONYMOUS_PRINCIPAL
+        )
+        request.state.principal = principal
+        yield
+        return
+
+    monitor = config.monitor
+    explicit_device = _auth_override(request) == "device"
+    try:
+        if entry.public:  # only reachable in monitor mode on a key-gated path
+            raise Unauthenticated("Authentication required.")
+        decision = await _decide(
+            request, runtime, entry, route_path, token, api_key, settings
+        )
+        principal = decision.principal
+        if monitor and gate and (
+            principal.tier is None or entry.tiers[principal.tier].is_anonymous
+        ):
+            # The monitor floor is today's key gate, whatever the file says:
+            # an anonymous tier on a key-gated path opens nothing here.
+            principal = _legacy_check(gate, _legacy_candidate(token, api_key), settings)
+    except DeviceFlowRequired:
+        if not monitor or explicit_device:
+            raise
+        record_auth("none", "would_reject")
+        if gate:
+            # Today's behaviour for a token-less call to a gated route.
+            _legacy_check(gate, None, settings)
+        principal = ANONYMOUS_PRINCIPAL
+    except AppError as e:
+        if not monitor:
+            raise
+        if gate:
+            # Monitor never opens a key-gated route, and never closes one to
+            # a key that works today: the caller needs a token that satisfied
+            # the tier (it did not) or the legacy key.
+            try:
+                principal = _legacy_check(
+                    gate, _legacy_candidate(token, api_key), settings
+                )
+            except HTTPException:
+                raise e from None
+            record_auth(principal.method, "would_reject")
+            request.state.principal = principal
+            yield
+            return
+        record_auth(BEARER if token else (API_KEY if api_key else "none"), "would_reject")
+        log.info("auth(monitor): would refuse route=%s code=%s", route_path, e.code)
+        principal = ANONYMOUS_PRINCIPAL
+
+    held: str | None = None
+    if principal.tier is not None:
+        held = _apply_limits(
+            request, response, runtime, entry, route_path, principal, monitor=monitor
+        )
+        record_access_tier(route_path, principal.tier)
+    request.state.principal = principal
+    try:
+        yield
+    finally:
+        if held is not None:
+            runtime.concurrency.release(held)
+
+
+def current_principal(request: Request) -> Principal:
+    """The caller, as decided by `enforce_access` for this request."""
+    return getattr(request.state, "principal", ANONYMOUS_PRINCIPAL)
+
+
+CurrentPrincipal = Annotated[Principal, Depends(current_principal)]
+
+
+def access_notice(request: Request) -> dict[str, str] | None:
+    """`{message, url}` when this answer is served through an anonymous tier
+    that has an `anonymous_hint`; else None. Query routes put it in the body."""
+    return getattr(request.state, "access_notice", None)
+
+
+AccessNotice = Annotated[dict[str, str] | None, Depends(access_notice)]
+
+
+def verified_upload_identity(
+    principal: Principal, config: AuthConfig
+) -> tuple[str | None, str | None]:
+    """(verified_requester, publish_source) for an upload by this caller.
+    Both None for key callers: their requester is whatever the body says."""
+    if not principal.is_oidc or principal.method == ANONYMOUS:
+        return None, None
+    return principal.requester, config.publish_source_for(principal.method, principal.groups)

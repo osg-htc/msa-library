@@ -103,9 +103,9 @@ class MsaSource(Base):
     # NULL => never cull. Else a cache entry from this source goes stale after
     # N days WITHOUT a query hit (popularity-based, not time-since-upload).
     idle_ttl_days: Mapped[int | None] = mapped_column(Integer)
-    # SQL LIKE patterns. A community upload whose msa_ingestions.requester
-    # matches any element is published under THIS source instead (DB trigger,
-    # migration 0017). Nothing in the app reads it; documented here only.
+    # RETIRED (migration 0018): always empty, read by nothing. Was 0017's SQL
+    # LIKE patterns on msa_ingestions.requester; the publish-time source flip
+    # is now driven by msa_ingestions.publish_source. Column kept for now.
     authorized_requesters: Mapped[list[str]] = mapped_column(
         ARRAY(Text), nullable=False, default=list, server_default="{}"
     )
@@ -160,6 +160,11 @@ class MsaIngestion(Base):
         DateTime(timezone=True), nullable=False
     )
     requester: Mapped[str | None] = mapped_column(Text)
+    # Set by the API from the caller's VERIFIED identity at upload-request
+    # time (0018): the msa_sources row the entry should publish under. The DB
+    # trigger applies it only if that source exists and is enabled. NULL =
+    # publish under the requested (community) source. No FK on purpose.
+    publish_source: Mapped[str | None] = mapped_column(Text)
     reject_reason: Mapped[str | None] = mapped_column(Text)
     cache_entry_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("msa_cache_entries.id", ondelete="SET NULL")

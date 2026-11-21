@@ -1,22 +1,25 @@
 -- promote_requester_source.sql — safety net behind the publish-time trigger
--- (migration 0017). Flips cache entries whose CURRENT source is :from_source
--- to the msa_sources row whose authorized_requesters (SQL LIKE patterns)
--- matches the contributing ingestion's requester. Driven by
--- promote_requester_source.sh, which sets the psql variable :from_source.
+-- (migrations 0017/0018). Flips cache entries whose CURRENT source is
+-- :from_source to the source named by the contributing ingestion's
+-- publish_source (set by the API from the caller's verified identity), if
+-- that names an existing, ENABLED msa_sources row — the same rule the trigger
+-- applies. Ingestions with publish_source NULL are never touched; requester
+-- names and msa_sources.authorized_requesters (retired in 0018) are not
+-- consulted. Driven by promote_requester_source.sh, which sets the psql
+-- variable :from_source.
 --
--- Since 0017 the trigger msa_cache_entries_requester_source_bi does this at
--- insert, so a normal run finds nothing. It still matters for (a) the one-off
--- backfill of rows published before the trigger existed, and (b) anything
--- that slipped past the trigger (e.g. rows inserted without an in-flight
--- ingestion row). Rows that would collide with an existing target-source entry
--- for the same (sequence_id, db_version) — a re-upload of an already-promoted
--- sequence — are SKIPPED and reported, never deleted.
+-- The trigger msa_cache_entries_requester_source_bi does this at insert, so a
+-- normal run finds nothing. It still matters for anything that slipped past
+-- the trigger (e.g. the target source was disabled at publish time and has
+-- been re-enabled since). Rows that would collide with an existing
+-- target-source entry for the same (sequence_id, db_version) — a re-upload of
+-- an already-promoted sequence — are SKIPPED and reported, never deleted.
 -- Idempotent: a second run finds nothing and changes nothing.
 begin;
 
 -- 1. Freeze the target set so both updates hit exactly the same rows.
---    One target per entry: if several sources claim a requester, the
---    alphabetically first name wins (mirrors the trigger's order by s.name).
+--    One target per entry: if several ingestions link to it with different
+--    publish_source values, the alphabetically first name wins.
 create temp table _reclass_ids on commit drop as
 with t as (
   select e.id, e.sequence_id, e.db_version, min(s.name) as to_source
@@ -24,8 +27,7 @@ with t as (
     join public.msa_ingestions   i on i.cache_entry_id = e.id
     join public.msa_sources      s on s.enabled
                                    and s.name <> e.source
-                                   and cardinality(s.authorized_requesters) > 0
-                                   and i.requester like any (s.authorized_requesters)
+                                   and s.name = i.publish_source
    where e.source = :'from_source'
    group by e.id, e.sequence_id, e.db_version
 )

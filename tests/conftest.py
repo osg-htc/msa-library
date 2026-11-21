@@ -18,10 +18,10 @@ import tempfile
 from collections.abc import AsyncGenerator
 
 import pytest
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ec
 
-TEST_DB = "af3cache_test"
+# Overridable so two suites can run at once without dropping each other's
+# database (each session drops and recreates TEST_DB).
+TEST_DB = os.environ.get("AF3_TEST_DB", "af3cache_test")
 # Host/port of the docker-compose test Postgres. Overridable so the suite can
 # run on a box where 5432 is already taken (e.g. the production VM, where the
 # prod db is bound to 127.0.0.1:5432 with a different password):
@@ -33,31 +33,25 @@ _PG_PORT = os.environ.get("AF3_TEST_PG_PORT", "5432")
 _ADMIN_DSN = f"postgresql://af3:af3@{_PG_HOST}:{_PG_PORT}/postgres"
 TEST_DATABASE_URL = f"postgresql+asyncpg://af3:af3@{_PG_HOST}:{_PG_PORT}/{TEST_DB}"
 
-# Inbound-JWT test config. A single ES256 (P-256) keypair is generated once per
-# session; its PUBLIC half is written to a temp PEM that the app loads as the
-# pinned verification key, and the PRIVATE half signs tokens via the
-# `mint_token` fixture. Env is set at import time — BEFORE any app module
-# imports get_settings() — so the pinned-key path is picked up.
-TEST_ISSUER = "https://ap40.uw.osg-htc.org"
-TEST_AUDIENCE = "https://af3-library.osg-htc.org"
-TEST_SCOPE = "write:/community-contributed"
-_EC_PRIVATE_KEY = ec.generate_private_key(ec.SECP256R1())
-_PUB_PEM = _EC_PRIVATE_KEY.public_key().public_bytes(
-    serialization.Encoding.PEM,
-    serialization.PublicFormat.SubjectPublicKeyInfo,
+# Access policy: the shipped auth.yaml.example, which is `enabled: false`
+# (the pre-OIDC behaviour), so every pre-existing test runs unchanged. Tests
+# of the policy itself install their own config with the `install_auth`
+# fixture. Set at import time, BEFORE app.main is imported: the file is
+# mandatory and create_app() refuses to start without it.
+_AUTH_FILE = pathlib.Path(tempfile.mkdtemp()) / "auth.yaml"
+_AUTH_FILE.write_text(
+    (
+        pathlib.Path(__file__).resolve().parent.parent
+        / "deploy" / "jetstream2" / "auth.yaml.example"
+    ).read_text()
 )
-_PUB_KEY_FILE = pathlib.Path(tempfile.mkdtemp()) / "ap40-pub.pem"
-_PUB_KEY_FILE.write_bytes(_PUB_PEM)
 
 os.environ["DATABASE_URL"] = TEST_DATABASE_URL
 os.environ.setdefault("API_KEYS", "test-key")
 os.environ.setdefault("ADMIN_API_KEY", "admin-test-key")
 os.environ.setdefault("TOKEN_ISSUER_IMPL", "stub")
 os.environ.setdefault("OSDF_CLIENT_IMPL", "stub")
-os.environ.setdefault("TRUSTED_ISSUERS", TEST_ISSUER)
-os.environ.setdefault("TOKEN_BEARER_AUDIENCE", TEST_AUDIENCE)
-os.environ.setdefault("UPLOAD_REQUIRED_SCOPE", TEST_SCOPE)
-os.environ.setdefault("JWT_PUBLIC_KEY_FILE", str(_PUB_KEY_FILE))
+os.environ["AUTH_CONFIG_FILE"] = str(_AUTH_FILE)
 
 
 async def _recreate_database() -> None:
@@ -233,50 +227,62 @@ def registry_override(namespaces_yaml):
     app.dependency_overrides.pop(get_capacity_gate, None)
 
 
+@pytest.fixture(autouse=True)
+def _no_discovery_backoff(monkeypatch):
+    """Tests flip the fake identity provider between down and up within one
+    test; the real few-second pause after a failed discovery would make the
+    recovery half fail. tests/test_oidc.py covers the pause itself."""
+    import app.auth.oidc as oidc
+
+    monkeypatch.setattr(oidc, "_DISCOVERY_RETRY_SECONDS", 0.0)
+
+
 @pytest.fixture
-def mint_token():
-    """Factory minting WLCG-profile ES256 tokens signed by the session keypair.
+def clock():
+    from tests.fake_cilogon import FakeClock
 
-    Defaults produce a token that passes the validator; override any field to
-    exercise a rejection path. `signing_key=<other ec key>` forges a bad
-    signature; `alg="none"` builds an unsigned token.
-    """
-    import time
-    import uuid
+    return FakeClock()
 
-    import jwt
 
-    def _mint(
-        *,
-        scope: str = TEST_SCOPE,
-        aud=TEST_AUDIENCE,
-        iss: str = TEST_ISSUER,
-        sub: str = "danny.morales",
-        wlcg_ver: str | None = "1.0",
-        exp_delta: int = 1200,
-        nbf_delta: int = 0,
-        iat_delta: int = 0,
-        include_iat: bool = True,
-        alg: str = "ES256",
-        kid: str | None = "6804",
-        signing_key=None,
-    ) -> str:
-        now = int(time.time())
-        payload: dict = {
-            "sub": sub,
-            "scope": scope,
-            "aud": aud,
-            "iss": iss,
-            "nbf": now + nbf_delta,
-            "exp": now + exp_delta,
-            "jti": str(uuid.uuid4()),
-        }
-        if include_iat:
-            payload["iat"] = now + iat_delta
-        if wlcg_ver is not None:
-            payload["wlcg.ver"] = wlcg_ver
-        headers = {"kid": kid} if kid is not None else {}
-        key = "" if alg == "none" else (signing_key or _EC_PRIVATE_KEY)
-        return jwt.encode(payload, key, algorithm=alg, headers=headers)
+@pytest.fixture
+def fake_cilogon(clock):
+    from tests.fake_cilogon import FakeCILogon
 
-    return _mint
+    return FakeCILogon(clock)
+
+
+@pytest.fixture
+async def install_auth(fake_cilogon, clock):
+    """Install an access policy on the app for one test.
+
+    `install_auth(doc=None, **top)` builds a config from `doc` (default: the
+    shipped example, enabled + enforce, pointed at the fake CILogon; keyword
+    arguments replace top-level keys), binds it to the app's routes and puts
+    it on `app.state.auth`. Returns the AuthRuntime. The previous runtime is
+    restored afterwards. Time is the `clock` fixture; device-flow polling
+    sleeps are skipped."""
+    from app.auth.access import AuthRuntime
+    from app.core.auth_config import parse_auth_config
+    from app.main import app
+    from tests.fake_cilogon import base_auth_doc
+
+    previous = app.state.auth
+    http = fake_cilogon.client()
+    installed: list = []
+
+    async def _no_sleep(seconds: float) -> None:
+        clock.advance(seconds)
+
+    def _install(doc: dict | None = None, **top):
+        cfg = parse_auth_config(doc if doc is not None else base_auth_doc(**top))
+        runtime = AuthRuntime(
+            cfg, http=http, clock=clock, monotonic=clock, sleep=_no_sleep
+        )
+        runtime.bind(app)
+        app.state.auth = runtime
+        installed.append(runtime)
+        return runtime
+
+    yield _install
+    app.state.auth = previous
+    await http.aclose()

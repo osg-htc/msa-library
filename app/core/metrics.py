@@ -254,6 +254,61 @@ SIMILARITY_BUILD_SECONDS = Histogram(
     buckets=(1, 5, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600),
 )
 
+# --- inbound auth (CILogon / auth.yaml) ---------------------------------------
+# `route` is the route TEMPLATE; `tier` is the tier's index within its entry
+# (or "none"). Never label by sub, requester, IP or token hash: unbounded.
+AUTH = Counter(
+    "af3cache_auth_total",
+    "Credential checks by credential type and outcome.",
+    # method: bearer | device | api_key | admin_key | none
+    # result: ok | rejected | forbidden | idp_unavailable | would_reject
+    ["method", "result"],
+)
+ACCESS_TIER = Counter(
+    "af3cache_access_tier_total",
+    "Requests admitted, by route template and the tier that admitted them.",
+    ["route", "tier"],
+)
+RATE_LIMIT = Counter(
+    "af3cache_rate_limit_total",
+    "Rate-limit decisions by route template, tier and outcome.",
+    ["route", "tier", "result"],  # allowed | limited | would_limit (monitor mode)
+)
+CONCURRENCY_REJECT = Counter(
+    "af3cache_concurrency_reject_total",
+    "Requests refused (or, in monitor mode, that would be) by a concurrency cap.",
+    ["route", "tier"],
+)
+TOKEN_CACHE = Counter(
+    "af3cache_token_cache_total",
+    "Inbound token cache lookups by outcome.",
+    # hit | miss | revalidated | rejected | negative_hit | stale_served
+    # | expired | unavailable | aud_mismatch | iss_mismatch
+    ["result"],
+)
+TOKEN_CACHE_ENTRIES = Gauge(
+    "af3cache_token_cache_entries",
+    "Entries currently held in the inbound token cache (negative ones included).",
+)
+IDP_REQUESTS = Counter(
+    "af3cache_idp_requests_total",
+    "Outbound requests to the identity provider by endpoint and outcome.",
+    # endpoint: discovery | userinfo | device_authorization | token
+    # result:   ok | rejected | unavailable
+    ["endpoint", "result"],
+)
+DEVICE_FLOW = Counter(
+    "af3cache_device_flow_total",
+    "Server-run device logins by outcome.",
+    # started | approved | denied | expired | timeout | disconnected
+    # | capped | idp_unavailable | idp_rejected (our client was refused)
+    ["result"],
+)
+DEVICE_FLOW_PENDING = Gauge(
+    "af3cache_device_flow_pending",
+    "Device logins currently waiting for a human (held connections).",
+)
+
 
 def _safe(fn):
     """Wrap a recorder so instrumentation can never raise into a request path."""
@@ -269,9 +324,15 @@ def _safe(fn):
 
 
 @_safe
-def record_request(method: str, route: str, status: int, seconds: float) -> None:
+def record_request(
+    method: str, route: str, status: int, seconds: float, *, observe_duration: bool = True
+) -> None:
     HTTP_REQUESTS.labels(method=method, route=route, status=str(status)).inc()
-    HTTP_DURATION.labels(method=method, route=route).observe(seconds)
+    # A held device login is minutes of a human reading a web page, not
+    # request latency: it is counted above but kept out of the histogram, or
+    # every p95 panel and latency alert would follow login behaviour.
+    if observe_duration:
+        HTTP_DURATION.labels(method=method, route=route).observe(seconds)
 
 
 @_safe
@@ -363,6 +424,53 @@ def record_similarity_build(
     SIMILARITY_BUILD.labels(build_type=build_type, result=result).inc()
     if seconds is not None:
         SIMILARITY_BUILD_SECONDS.labels(build_type=build_type).observe(seconds)
+
+
+@_safe
+def record_auth(method: str, result: str) -> None:
+    AUTH.labels(method=method, result=result).inc()
+
+
+@_safe
+def record_access_tier(route: str, tier: int | None) -> None:
+    ACCESS_TIER.labels(route=route, tier="none" if tier is None else str(tier)).inc()
+
+
+@_safe
+def record_rate_limit(route: str, tier: int | None, result: str) -> None:
+    RATE_LIMIT.labels(
+        route=route, tier="none" if tier is None else str(tier), result=result
+    ).inc()
+
+
+@_safe
+def record_concurrency_reject(route: str, tier: int | None) -> None:
+    CONCURRENCY_REJECT.labels(route=route, tier="none" if tier is None else str(tier)).inc()
+
+
+@_safe
+def record_token_cache(result: str) -> None:
+    TOKEN_CACHE.labels(result=result).inc()
+
+
+@_safe
+def set_token_cache_entries(n: int) -> None:
+    TOKEN_CACHE_ENTRIES.set(n)
+
+
+@_safe
+def record_idp_request(endpoint: str, result: str) -> None:
+    IDP_REQUESTS.labels(endpoint=endpoint, result=result).inc()
+
+
+@_safe
+def record_device_flow(result: str) -> None:
+    DEVICE_FLOW.labels(result=result).inc()
+
+
+@_safe
+def record_device_flow_pending(delta: int) -> None:
+    DEVICE_FLOW_PENDING.inc(delta)
 
 
 class DbPoolCollector:

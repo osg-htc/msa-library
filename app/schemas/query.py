@@ -54,5 +54,20 @@ class QuerySeqResult(BaseModel):
     hits: list[QueryHit]
 
 
+class AccessNotice(BaseModel):
+    """Non-blocking pointer attached to answers served through an anonymous
+    access tier (auth.yaml `anonymous_hint`): where to sign in or enrol."""
+
+    message: str
+    url: str
+
+
+def _absent(v: object) -> bool:
+    return v is None
+
+
 class QueryResponse(BaseModel):
     results: list[QuerySeqResult]
+    # Present only on anonymous-tier answers; the key is omitted (not null)
+    # for everyone else, so authenticated callers see the body unchanged.
+    notice: AccessNotice | None = Field(default=None, exclude_if=_absent)

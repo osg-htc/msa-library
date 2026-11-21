@@ -64,7 +64,7 @@ OSPool job ──HTTP──> FastAPI (this repo) ──> PostgreSQL
   `rejected` with reason `Expired - Upload unverifiable`. `dry_run` reports
   without acting.
 - `POST /v1/admin/maintenance/run` — idle sweep + reaper (cron/scheduler hits
-  this). Admin-key gated.
+  this). Admin tier.
 - `POST /v2/query` — **experimental**: `/v1/query` plus an opt-in
   `"similarity_search": true`. On an exact miss it runs an MMseqs2 search over
   every sequence with an active cache entry and returns near-identical
@@ -93,7 +93,10 @@ OSPool job ──HTTP──> FastAPI (this repo) ──> PostgreSQL
   container needs the dedicated deploy key + pinned known_hosts mounts from
   `docker-compose.api.yml`; `helpers/reclassify_{export,poll}.sh` are curl
   wrappers for cron.
-- `GET /healthz` — DB ping, no auth.
+- `GET /v1/admin/auth/cache`, `POST /v1/admin/auth/cache/flush`,
+  `POST /v1/admin/auth/cache/evict` — inspect, clear, or evict one identity
+  from the in-memory inbound token cache (see "Access control").
+- `GET /healthz` — DB ping, no auth. `GET /v1/stats` is public too.
 
 ### Retention & identity
 
@@ -110,8 +113,43 @@ coarsened bump (≤1 write/day per hot entry). Upload-request refuses a
 instead of recomputing; once stale it's contributable again. Objects are
 immutable & uniquely named (`…/{seq_hash}/{source_slug}/{ingestion_id}.a3m`).
 
-All `/v1/*` require a static API key (`X-API-Key:` or `Authorization: Bearer`).
-`/v1/admin/*` requires the admin key.
+### Access control
+
+Who may call which route is defined in one policy file, `auth.yaml`
+(`AUTH_CONFIG_FILE`, template `deploy/jetstream2/auth.yaml.example`), read at
+startup. The file is mandatory: the app refuses to start without a valid one,
+or when a route has no entry in it.
+
+- **Identity** is a CILogon access token (`Authorization: Bearer <token>`;
+  OSPool jobs read it from `$_CONDOR_CREDS/<service>.use`). Tokens are opaque
+  and are validated at CILogon's userinfo endpoint, with an in-memory cache.
+  **Authorization** is COmanage group membership from the `isMemberOf` claim.
+- **Static API keys** (`X-API-Key`, from `API_KEYS` / `ADMIN_API_KEY`) remain
+  accepted on every route tier that still lists them.
+- A request **without a credential** gets, per route, an anonymous
+  rate-limited answer, an interactive device login run by the server on the
+  held connection, or a 401.
+
+With the shipped policy in `enforce` mode:
+
+| Routes | Access |
+|---|---|
+| `/healthz`, `/v1/stats` | public |
+| `POST /v1/query` | members unlimited; everyone else anonymous, rate-limited per IP |
+| `POST /v2/query` | members (token or device login) |
+| `/v1/uploads/*` | members (token, device login, or the API key during migration) |
+| `/v1/admin/*` | admins group (token or device login), or the admin key |
+
+`enabled: false` in the file restores the previous behaviour (query routes
+public, uploads behind `API_KEYS`, admin behind `ADMIN_API_KEY`).
+`enforcement: monitor` keeps those key gates, also accepts tokens there, and
+only counts what the policy would refuse or limit elsewhere. For token
+callers the upload `requester` is taken from the token, and uploads by admins
+publish as `OSG-Generated`. Errors are 401 `unauthenticated`, 403 `forbidden`
+(with an enrollment pointer), 429 `rate_limited` and 503 `idp_unavailable`.
+Full reference, client contract and worked examples:
+[`deploy/jetstream2/docs/auth.md`](deploy/jetstream2/docs/auth.md); rollout
+and rollback: `deploy/jetstream2/docs/redeploy.md`, Phase 11.
 
 ## Token issuance
 
@@ -197,6 +235,7 @@ local CA. A real domain flips Caddy to automatic Let's Encrypt via `PUBLIC_HOST`
 curl -LsSf https://astral.sh/uv/install.sh | sh        # if needed
 docker compose up -d                                    # Postgres 16
 cp .env.example .env                                    # tweak as needed
+cp deploy/jetstream2/auth.yaml.example auth.yaml        # mandatory access policy (enabled: false)
 uv sync
 uv run alembic upgrade head                             # migrations 0001..0008
 uv run uvicorn app.main:app --reload
@@ -230,7 +269,8 @@ uv run ruff check .
 ## Environment
 
 See `.env.example`. Key vars: `DATABASE_URL`, `API_KEYS` (comma-separated set,
-rotation-friendly), `ADMIN_API_KEY`, `TOKEN_ISSUER_IMPL`, `OSDF_CLIENT_IMPL`,
+rotation-friendly), `ADMIN_API_KEY`, `AUTH_CONFIG_FILE` (the access policy
+YAML, mandatory), `TOKEN_ISSUER_IMPL`, `OSDF_CLIENT_IMPL`,
 `MAX_UPLOAD_SIZE_BYTES`, `TOKEN_TTL_SECONDS` (1200), `OSDF_NAMESPACE_TEMPLATE`,
 `PELICAN_NAMESPACES_FILE` (the namespace registry YAML), `PELICAN_TOKEN_BINARY`,
 `REAP_GRACE_HOURS`, `ACCESS_BUMP_GRANULARITY_SECONDS`, and the

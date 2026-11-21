@@ -54,6 +54,14 @@
 		respond 404
 	}
 	handle {
+		# The API holds some responses open and streams them (the device
+		# login in docs/auth.md prints a sign-in link, waits for the human,
+		# then sends the result). No flush setting is needed, and none should
+		# be added: Caddy flushes a response of unknown length immediately
+		# by itself, while `flush_interval -1` would also stop Caddy from
+		# cancelling the upstream request when the client disconnects,
+		# leaving abandoned logins holding their slot until they time out.
+		# (Both behaviours checked against Caddy 2.11.)
 		reverse_proxy api:8000
 	}
 }

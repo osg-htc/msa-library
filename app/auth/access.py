@@ -59,6 +59,7 @@ from app.auth.principal import (
     derive_requester,
 )
 from app.auth.token_cache import TokenCache, TokenState
+from app.core.access_log import note
 from app.core.auth_config import (
     AuthConfig,
     ResolvedEnrollment,
@@ -247,6 +248,21 @@ def _key_principal(kinds: frozenset[str], key: str, wanted: str | None = None) -
     return Principal(method=method, key_fingerprint=_fingerprint(key))
 
 
+def _note_principal(request: Request, principal: Principal) -> None:
+    """Who the caller is, for the access log line. Called as soon as an
+    identity is established, so a 403 or 429 line names the caller too."""
+    note(
+        request,
+        auth=principal.method,
+        who=principal.requester,
+        sub=principal.sub,
+        groups=principal.groups or None,
+        tier=principal.tier,
+        stale=principal.stale or None,
+        key=principal.key_fingerprint,
+    )
+
+
 def _oidc_principal(
     config: AuthConfig, method: str, claims: dict, *, stale: bool = False
 ) -> Principal:
@@ -359,6 +375,7 @@ async def _decide(
     device_claims = getattr(request.state, "device_claims", None)
     if device_claims is not None:
         principal = _oidc_principal(config, DEVICE, device_claims)
+        _note_principal(request, principal)
         sel = select_tier(entry, principal, frozenset())
         if sel.tier is None:
             record_auth(DEVICE, "forbidden")
@@ -384,11 +401,13 @@ async def _decide(
     pending_error: AppError | None = None
     if token:
         result = await runtime.tokens.lookup(token)
+        note(request, token_cache=result.cache)
         if result.state in (TokenState.VALID, TokenState.STALE):
             principal = _oidc_principal(
                 config, BEARER, dict(result.claims or {}),
                 stale=result.state is TokenState.STALE,
             )
+            _note_principal(request, principal)
             sel = select_tier(entry, principal, frozenset())
             if sel.tier is not None:
                 record_auth(BEARER, "ok")
@@ -413,6 +432,7 @@ async def _decide(
                 return as_anonymous()
         else:
             record_auth(BEARER, "rejected")
+            note(request, reason=result.reason or "rejected")
             pending_error = _unauthenticated(
                 f"The access token was not accepted ({result.reason or 'rejected'})."
             )
@@ -445,6 +465,7 @@ async def _decide(
                 "auth: rejected route=%s credential matched no configured key "
                 "(sha256=%s… len=%d)", route_path, _fingerprint(key), len(key),
             )
+            note(request, reason="invalid_api_key", key=_fingerprint(key))
             pending_error = Unauthenticated(
                 "invalid API key",
                 headers={"WWW-Authenticate": 'Bearer error="invalid_token"'},
@@ -459,6 +480,7 @@ async def _decide(
     # login prompt or a quiet downgrade to anonymous.
     if not token and not key and request.headers.get("authorization") is not None:
         record_auth(BEARER, "rejected")
+        note(request, auth=BEARER, reason="empty_authorization")
         raise _unauthenticated(
             "The Authorization header carries no bearer token "
             "(expected 'Authorization: Bearer <token>')."
@@ -472,6 +494,7 @@ async def _decide(
     if entry.on_no_credential == "anonymous" and anon is not None:
         return as_anonymous()
     record_auth("none", "rejected")
+    note(request, reason="no_credential")
     raise Unauthenticated(
         "Authentication required.",
         extra={"remedy": _REMEDY_401},
@@ -552,6 +575,7 @@ def _apply_limits(
             record_rate_limit(route_path, principal.tier, "would_limit")
         else:
             record_rate_limit(route_path, principal.tier, "limited")
+            note(request, result="rate_limited", reason="rate")
             retry = max(1, math.ceil(d.retry_after))
             extra: dict[str, Any] = {"retry_after": retry}
             message = f"Rate limit reached; retry in {retry} s."
@@ -578,6 +602,7 @@ def _apply_limits(
         else:
             record_concurrency_reject(route_path, principal.tier)
             if not monitor:
+                note(request, result="rate_limited", reason="concurrency")
                 raise RateLimited(
                     f"Too many requests in flight (limit {c.max_in_flight}); retry shortly.",
                     extra={"retry_after": 1},
@@ -594,8 +619,24 @@ def _legacy_candidate(token: str | None, api_key: str | None) -> str | None:
     return api_key or token
 
 
-def _legacy_check(gate: str, candidate: str | None, settings: Settings) -> Principal:
-    """The pre-OIDC key gates, with their original 401 bodies."""
+def _legacy_check(
+    gate: str, candidate: str | None, settings: Settings, request: Request | None = None
+) -> Principal:
+    """The pre-OIDC key gates, with their original 401 bodies. `request` is
+    only for the access log line."""
+    try:
+        return _legacy_gate(gate, candidate, settings)
+    except HTTPException:
+        if request is not None:
+            note(
+                request, result="unauthenticated",
+                reason="invalid_key" if candidate else "no_credential",
+                key=_fingerprint(candidate) if candidate else None,
+            )
+        raise
+
+
+def _legacy_gate(gate: str, candidate: str | None, settings: Settings) -> Principal:
     if gate == ADMIN_KEY:
         if not candidate or ADMIN_KEY not in _key_kinds(candidate, settings):
             raise HTTPException(
@@ -640,21 +681,32 @@ async def enforce_access(
         # Every APIRoute is bound at startup, so this is a route registered
         # afterwards. Fail closed.
         log.error("auth: no policy bound for %s %s", request.method, route_path)
+        note(request, result="forbidden", reason="no_policy")
         raise Forbidden("This route has no access policy.")
 
     gate = legacy_gate(route_path)
 
     if entry.public and (config.enabled and not (config.monitor and gate)):
         request.state.principal = ANONYMOUS_PRINCIPAL
+        note(request, auth="public", result="ok")
         yield
         return
 
+    # What the caller presented; replaced by what admitted them on success.
+    presented = (
+        DEVICE if getattr(request.state, "device_claims", None) is not None
+        else BEARER if token else API_KEY if api_key else "none"
+    )
+    note(request, auth=presented, result=None, reason=None)
+
     if not config.enabled:
         principal = (
-            _legacy_check(gate, _legacy_candidate(token, api_key), settings)
+            _legacy_check(gate, _legacy_candidate(token, api_key), settings, request)
             if gate else ANONYMOUS_PRINCIPAL
         )
         request.state.principal = principal
+        _note_principal(request, principal)
+        note(request, result="ok")
         yield
         return
 
@@ -673,18 +725,24 @@ async def enforce_access(
         ):
             # The monitor floor is today's key gate, whatever the file says:
             # an anonymous tier on a key-gated path opens nothing here.
-            principal = _legacy_check(gate, _legacy_candidate(token, api_key), settings)
+            principal = _legacy_check(
+                gate, _legacy_candidate(token, api_key), settings, request
+            )
     except DeviceFlowRequired:
         if not monitor or explicit_device:
+            note(request, result="device_flow")
             raise
         record_auth("none", "would_reject")
         if gate:
             # Today's behaviour for a token-less call to a gated route.
-            _legacy_check(gate, None, settings)
+            _legacy_check(gate, None, settings, request)
+        would_reject = "device_flow"
         principal = ANONYMOUS_PRINCIPAL
     except AppError as e:
         if not monitor:
+            note(request, result=e.code)
             raise
+        would_reject = e.code
         if gate:
             # Monitor never opens a key-gated route, and never closes one to
             # a key that works today: the caller needs a token that satisfied
@@ -694,14 +752,27 @@ async def enforce_access(
                     gate, _legacy_candidate(token, api_key), settings
                 )
             except HTTPException:
+                note(request, result=e.code)
                 raise e from None
             record_auth(principal.method, "would_reject")
             request.state.principal = principal
+            _note_principal(request, principal)
+            note(request, result="would_reject", reason=e.code)
             yield
             return
         record_auth(BEARER if token else (API_KEY if api_key else "none"), "would_reject")
         log.info("auth(monitor): would refuse route=%s code=%s", route_path, e.code)
         principal = ANONYMOUS_PRINCIPAL
+    else:
+        would_reject = None
+
+    if would_reject is None:
+        _note_principal(request, principal)
+        note(request, result="ok", reason=None)
+    else:
+        # Monitor let through a caller the policy would have refused. Keep
+        # whatever identity was noted; say what enforce would have answered.
+        note(request, result="would_reject", reason=would_reject)
 
     held: str | None = None
     if principal.tier is not None:
@@ -803,6 +874,7 @@ class OptionGrant:
         if sel.tier is not None:
             self._tier = sel.tier
             record_access_tier(label, sel.tier)
+            note(self._request, option=f"{self.name}:{sel.tier}")
             return
 
         record_access_tier(label, None)
@@ -823,11 +895,16 @@ class OptionGrant:
             error = Forbidden(message, extra=extra)
         if config.monitor:
             record_auth(principal.method, "would_reject")
+            note(self._request, option=f"{self.name}:would_deny")
             log.info(
                 "auth(monitor): would refuse route=%s option=%s code=%s",
                 route_path, self.name, error.code,
             )
             return
+        note(
+            self._request, result=error.code,
+            option=f"{self.name}:{'idp_unavailable' if sel.stale_blocked else 'denied'}",
+        )
         log.info(
             "auth: option refused route=%s option=%s code=%s sub=%s requester=%s groups=%s",
             route_path, self.name, error.code, principal.sub, principal.requester,
@@ -870,6 +947,10 @@ class OptionGrant:
                 record_rate_limit(label, tier_index, "would_limit")
             else:
                 record_rate_limit(label, tier_index, "limited")
+                note(
+                    self._request, result="rate_limited", reason="rate",
+                    option=f"{self.name}:limited",
+                )
                 retry = max(1, math.ceil(d.retry_after))
                 raise RateLimited(
                     f"Rate limit for '{self.name}' reached; retry in {retry} s.",
@@ -884,6 +965,10 @@ class OptionGrant:
                 return key
             record_concurrency_reject(label, tier_index)
             if not monitor:
+                note(
+                    self._request, result="rate_limited", reason="concurrency",
+                    option=f"{self.name}:limited",
+                )
                 raise RateLimited(
                     f"Too many '{self.name}' requests in flight "
                     f"(limit {c.max_in_flight}); retry shortly.",

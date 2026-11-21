@@ -22,10 +22,10 @@ from __future__ import annotations
 import logging
 from collections import defaultdict
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from sqlalchemy import text
 
-from app.api.routes_query import _QUERY_METRIC_BUMP_SQL
+from app.api.routes_query import _QUERY_METRIC_BUMP_SQL, note_query
 from app.auth.access import AccessNotice, OptionGrant, option_gate
 from app.auth.device_route import PolicyRoute
 from app.core.metrics import QUERY_INFLIGHT, record_query
@@ -68,6 +68,7 @@ def _hit_from_row(r: LookupRow, similarity: SimilarityStats | None = None) -> Qu
 @router.post("/query", response_model=QueryResponseV2)
 async def query_v2(
     req: QueryRequestV2,
+    request: Request,
     notice: AccessNotice,
     svc: SequenceService = Depends(get_sequence_service),
     similarity: SimilarityServiceBase = Depends(get_similarity_service),
@@ -136,6 +137,12 @@ async def query_v2(
                 if grouped[h]:
                     match_type[h] = "similar"
 
+        # Similar neighbours count as an answer here (match=similar), unlike
+        # in the hit-ratio metrics above.
+        note_query(
+            request, len(order), sum(1 for h in order if grouped[h]),
+            match=match_type[order[0]] if len(order) == 1 else None,
+        )
         return QueryResponseV2(
             results=[
                 QuerySeqResultV2(

@@ -88,6 +88,12 @@ def create_app() -> FastAPI:
         # Readable by the portal pages on anonymous /v1/query answers.
         expose_headers=["X-Access-Hint", "X-Access-Hint-Url", "X-RateLimit-Remaining"],
     )
+    # One log line per request (who, credential, tier, limits, cache outcome).
+    # Added before MetricsMiddleware so it sits just inside it; both are
+    # outside CORS and see every request.
+    from app.core.middleware import AccessLogMiddleware
+
+    app.add_middleware(AccessLogMiddleware)
     # Prometheus instrumentation. Added AFTER CORSMiddleware, and Starlette's
     # add_middleware PREPENDS, so this ends up OUTERMOST -- it therefore times
     # the complete request and also sees preflights CORS rejects (those never

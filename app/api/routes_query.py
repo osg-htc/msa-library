@@ -10,11 +10,12 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from sqlalchemy import text
 
 from app.auth.access import AccessNotice
 from app.auth.device_route import PolicyRoute
+from app.core.access_log import note
 from app.core.metrics import QUERY_INFLIGHT, record_query
 from app.schemas.query import QueryHit, QueryRequest, QueryResponse, QuerySeqResult
 from app.services.deps import get_sequence_service
@@ -37,9 +38,17 @@ _QUERY_METRIC_BUMP_SQL = (
 )
 
 
+def note_query(request: Request, sequences: int, hits: int, match: str | None = None) -> None:
+    """The query outcome on the access log line. `hits` is sequences
+    answered, not cache entries returned."""
+    outcome = "miss" if hits == 0 else "hit" if hits >= sequences else "partial"
+    note(request, query=outcome, seqs=sequences, hits=hits, match=match)
+
+
 @router.post("/query", response_model=QueryResponse)
 async def query(
     req: QueryRequest,
+    request: Request,
     notice: AccessNotice,
     svc: SequenceService = Depends(get_sequence_service),
 ) -> QueryResponse:
@@ -88,6 +97,7 @@ async def query(
         # Real-time counterpart to the query_metrics table below. Same numbers, no
         # DB write -- which is what makes a cache hit ratio cheap to graph.
         record_query(len(order), hits_served)
+        note_query(request, len(order), hits_served)
         try:
             async with svc.session.begin_nested():
                 await svc.session.execute(

@@ -50,3 +50,7 @@ def configure_logging(level: int = logging.INFO) -> None:
     # revalidation is a request; af3cache_idp_requests_total already counts
     # them. Warnings and errors still come through.
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    # uvicorn's per-request lines are replaced by the `af3cache.access` line
+    # (app/core/middleware.py), which carries the same facts plus who called.
+    # uvicorn's startup and error logging is untouched.
+    logging.getLogger("uvicorn.access").setLevel(logging.WARNING)

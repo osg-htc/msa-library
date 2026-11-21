@@ -66,6 +66,9 @@ class TokenResult:
     # Set for VALID and STALE. Claims are never logged, so not in the repr either.
     claims: Mapping[str, Any] | None = field(default=None, repr=False)
     reason: str | None = None  # short, token-free
+    # How the cache answered, for the access log: the value counted in
+    # af3cache_token_cache_total (hit, miss, revalidated, negative_hit, ...).
+    cache: str | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass
@@ -148,19 +151,23 @@ class TokenCache:
                 return None  # lapsed: the token is unknown again
             self._entries.move_to_end(key)
             record_token_cache("negative_hit")
-            return TokenResult(TokenState.REJECTED, reason=entry.reason)
+            return TokenResult(
+                TokenState.REJECTED, reason=entry.reason, cache="negative_hit"
+            )
         if self._expired(entry, now):
             return self._expire(key)
         if entry.failures:
             if now < entry.retry_at:
                 self._entries.move_to_end(key)
                 record_token_cache("stale_served")
-                return TokenResult(TokenState.STALE, entry.claims, "idp_unavailable")
+                return TokenResult(
+                    TokenState.STALE, entry.claims, "idp_unavailable", cache="stale_served"
+                )
             return None
         if now - entry.fetched_at < self._cfg.revalidate_after_seconds:
             self._entries.move_to_end(key)
             record_token_cache("hit")
-            return TokenResult(TokenState.VALID, entry.claims)
+            return TokenResult(TokenState.VALID, entry.claims, cache="hit")
         return None
 
     async def _fetch(self, key: str, token: str, epoch: int) -> TokenResult:
@@ -171,7 +178,9 @@ class TokenCache:
         except Exception as e:  # noqa: BLE001 - userinfo() should not raise; fail closed
             log.error("token cache: userinfo raised %s", type(e).__name__)
             record_token_cache("unavailable")
-            return TokenResult(TokenState.UNAVAILABLE, reason="internal_error")
+            return TokenResult(
+                TokenState.UNAVAILABLE, reason="internal_error", cache="unavailable"
+            )
         now = self._clock()
         entry = self._entries.get(key)
         known = entry if isinstance(entry, _Valid) else None
@@ -182,7 +191,9 @@ class TokenCache:
         if res.status == "unavailable":
             if known is None:
                 record_token_cache("unavailable")
-                return TokenResult(TokenState.UNAVAILABLE, reason="idp_unavailable")
+                return TokenResult(
+                    TokenState.UNAVAILABLE, reason="idp_unavailable", cache="unavailable"
+                )
             known.failures += 1
             backoff = BACKOFF_START_SECONDS * 2 ** min(known.failures - 1, 30)
             known.retry_at = now + min(backoff, self._cfg.revalidate_after_seconds)
@@ -193,7 +204,9 @@ class TokenCache:
                     res.detail, known.sub,
                 )
             record_token_cache("stale_served")
-            return TokenResult(TokenState.STALE, known.claims, "idp_unavailable")
+            return TokenResult(
+                TokenState.STALE, known.claims, "idp_unavailable", cache="stale_served"
+            )
 
         if res.status == "ok":
             claims = res.claims or {}
@@ -211,7 +224,7 @@ class TokenCache:
                 key, _Negative(until=now + self._cfg.negative_cache_seconds, reason=reason)
             )
             record_token_cache(metric)
-            return TokenResult(TokenState.REJECTED, reason=reason)
+            return TokenResult(TokenState.REJECTED, reason=reason, cache=metric)
 
         frozen = MappingProxyType(dict(claims))
         sub = claims["sub"]
@@ -222,7 +235,7 @@ class TokenCache:
             known.failures, known.retry_at = 0, 0.0
             self._entries.move_to_end(key)
             record_token_cache("revalidated")
-            return TokenResult(TokenState.VALID, frozen)
+            return TokenResult(TokenState.VALID, frozen, cache="revalidated")
 
         record_token_cache("miss")
         if epoch == self._epoch:
@@ -233,7 +246,7 @@ class TokenCache:
                     base=self._base(claims, now, sub), fetched_at=now,
                 ),
             )
-        return TokenResult(TokenState.VALID, frozen)
+        return TokenResult(TokenState.VALID, frozen, cache="miss")
 
     # -- expiry -------------------------------------------------------------------
 
@@ -261,7 +274,7 @@ class TokenCache:
     def _expire(self, key: str) -> TokenResult:
         self._drop(key)
         record_token_cache("expired")
-        return TokenResult(TokenState.REJECTED, reason="expired")
+        return TokenResult(TokenState.REJECTED, reason="expired", cache="expired")
 
     def _dead(self, entry: _Valid | _Negative, now: float) -> bool:
         if isinstance(entry, _Negative):

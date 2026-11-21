@@ -1169,6 +1169,57 @@ with a token sends `-H "Authorization: Bearer $TOKEN"` instead.
   on a key upload does not publish as OSG-Generated, whatever `requester` it
   declares. Rows already published are not touched.
 
+## Access log
+
+The api writes one line per request on the `af3cache.access` logger, after the
+response has been sent. It replaces uvicorn's own `"POST /v2/query HTTP/1.1"
+200 OK` lines, which are switched off. `/metrics` and `/healthz` are not
+logged.
+
+```
+2026-11-21 21:40:02,118 INFO af3cache.access POST /v2/query route=/v2/query status=200 ms=41.7 ip=128.104.1.2 auth=bearer result=ok who=user@wisc.edu sub=http://cilogon.org/serverE/users/123 groups=users tier=0 token_cache=hit option=similarity_search:0 query=miss seqs=1 hits=0
+2026-11-21 21:40:09,530 INFO af3cache.access POST /v2/query route=/v2/query status=429 ms=3.1 ip=128.104.1.2 auth=bearer result=rate_limited reason=rate who=user@wisc.edu sub=http://cilogon.org/serverE/users/123 groups=users tier=0 token_cache=hit option=similarity_search:limited
+2026-11-21 21:41:15,004 INFO af3cache.access POST /v1/query route=/v1/query status=200 ms=2.0 ip=203.0.113.9 auth=anonymous result=ok tier=1 query=hit seqs=1 hits=1
+2026-11-21 21:41:40,871 INFO af3cache.access POST /v1/uploads/request route=/v1/uploads/request status=401 ms=0.9 ip=203.0.113.9 auth=bearer result=unauthenticated reason=expired token_cache=negative_hit
+```
+
+The line starts with the method and the request path (never the query
+string), then `key=value` fields. A field that does not apply is left out.
+
+| Field | Meaning |
+|---|---|
+| `route` | the route template; `<unmatched>` for a path no route serves |
+| `status`, `ms` | HTTP status and time to the end of the response. A held device login is `status=200` whatever its outcome (see `device`) and `ms` includes the human wait. |
+| `ip` | client address as the api sees it (the real client behind Caddy) |
+| `auth` | what admitted the caller: `bearer`, `device`, `api_key`, `admin_key`, `anonymous`, or `public` for a public route. On a refusal: what was presented (`none` = no credential). |
+| `result` | the access decision: `ok`, `unauthenticated` (401), `forbidden` (403), `rate_limited` (429), `idp_unavailable` (503), `device_flow` (a login was offered and not completed), `would_reject` (monitor mode let it through) |
+| `reason` | why, on a refusal: the token cache's reason (`expired`, `aud_mismatch`, ...), `no_credential`, `invalid_api_key`, `empty_authorization`, `rate`, `concurrency`, `device_logins`. With `would_reject`: what `enforce` would have answered. |
+| `who`, `sub`, `groups` | the requester claim, the CILogon `sub` and the matched group names of a token caller. Present on 403 and 429 lines too. |
+| `tier` | index of the route tier that admitted the caller |
+| `stale=1` | served on cached claims that could not be revalidated (CILogon unreachable) |
+| `key` | fingerprint (first 12 hex of the SHA-256) of the API key presented, never the key |
+| `token_cache` | how the token was resolved: `hit` (cached, no upstream call), `miss` (first sight, userinfo asked), `revalidated`, `negative_hit` (recently rejected, not asked again), `stale_served`, `expired`, `rejected`, `unavailable`, `aud_mismatch`, `iss_mismatch`. Same values as `af3cache_token_cache_total`. |
+| `option` | a route option that was asked for: `<name>:<tier>` admitted by that option tier, `<name>:denied` (403), `<name>:limited` (429), `<name>:would_deny` (monitor), `<name>:idp_unavailable` |
+| `device` | outcome of a held device login: `approved`, `denied`, `expired`, `timeout`, `disconnected`, `capped` |
+| `query`, `seqs`, `hits`, `match` | query routes: `hit`, `miss` or `partial`; sequences asked and answered; on `/v2/query`, `exact` or `similar` |
+
+Tokens, keys, claims, request bodies and query strings are never written.
+Values that contain spaces, quotes or non-printable characters are written as
+a JSON string (`who="a b"`), so a line cannot be forged or split by a caller.
+`who` and `sub` identify people: treat the api log accordingly.
+
+Reading it:
+
+```bash
+cd /opt/af3-cache/deploy/jetstream2
+L="docker compose -f docker-compose.prod.yml -f docker-compose.api.yml logs --no-log-prefix"
+$L --since 1h api | grep af3cache.access                       # all traffic
+$L --since 1h api | grep af3cache.access | grep -v ' result=ok' # every refusal
+$L --since 1h api | grep ' who=user@wisc.edu '                 # one person
+$L --since 1h api | grep -c ' token_cache=miss '               # userinfo lookups
+$L -f api | grep --line-buffered ' option=similarity_search'   # follow similarity use
+```
+
 ## Metrics
 
 All on the api's `/metrics` (scraped at `api:8000`, blocked at the edge).

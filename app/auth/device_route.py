@@ -49,6 +49,7 @@ from app.auth.groups import resolve_groups
 from app.auth.limits import ip_key
 from app.auth.oidc import DeviceAuthorization, IdpError, IdpRejected
 from app.auth.principal import derive_requester
+from app.core.access_log import note
 from app.core.auth_config import RouteEntry
 from app.core.errors import (
     AppError,
@@ -120,6 +121,7 @@ async def _start(
 
     if not runtime.device_starts.check(ip, cfg.starts_per_minute_per_ip).allowed:
         record_device_flow("capped")
+        note(request, result="rate_limited", reason="device_logins", device="capped")
         raise RateLimited(
             "Too many login attempts from this address; retry in a minute.",
             extra={"retry_after": 60}, headers={"Retry-After": "60"},
@@ -129,6 +131,7 @@ async def _start(
         or runtime.device.pending_per_ip.get(ip, 0) >= cfg.max_pending_per_ip
     ):
         record_device_flow("capped")
+        note(request, result="rate_limited", reason="device_logins", device="capped")
         raise RateLimited(
             "Too many logins are already waiting for approval; finish or "
             "cancel one and retry.",
@@ -334,6 +337,7 @@ async def _stream(
         runtime.device.remove(ip)
         record_device_flow_pending(-1)
         record_device_flow(outcome)
+        note(request, device=outcome)
 
 
 async def _rerun(request: Request, original: Handler, claims: dict) -> tuple[int, Any]:

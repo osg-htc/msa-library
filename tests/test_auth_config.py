@@ -290,3 +290,82 @@ def test_header_bound_strings_must_be_ascii():
     _bad(lambda d: d["enrollments"]["signin"].update(message="Sign in \u2014 now"), "ASCII")
     _bad(lambda d: d["enrollments"]["signin"].update(url="https://x/\u00e9"), "ASCII")
     _bad(lambda d: d["enrollments"]["signin"].update(url="https://x/a b"), "ASCII")
+
+
+# --- route options -------------------------------------------------------------
+
+
+def _option(doc, **option):
+    option.setdefault("tiers", [{"who": ["users"]}])
+    _routes(doc)["/v2/query"]["options"] = {"similarity_search": option}
+
+
+def test_route_options_parse():
+    doc = base_auth_doc()
+    _option(doc, tiers=[
+        {"who": ["admins"], "rate_limit": "none"},
+        {"who": ["users"], "rate_limit": {"per_minute": 30, "key": "identity"},
+         "concurrency": {"max_in_flight": 1, "key": "identity"}},
+    ])
+    entry = parse_auth_config(doc).entry_for("/v2/query", "POST")
+    opt = entry.options["similarity_search"]
+    assert opt.tiers[0].rate_limit is None
+    assert opt.tiers[1].concurrency.max_in_flight == 1
+    assert opt.accepted_groups == ["admins", "users"]
+    # no block: nothing extra
+    assert parse_auth_config(base_auth_doc()).entry_for("/v2/query", "POST").options == {}
+
+
+def test_route_option_validation():
+    _bad(lambda d: _option(d, tiers=[]), "options.similarity_search.tiers")
+    _bad(lambda d: _option(d, bogus=1), "bogus")
+    _bad(lambda d: _option(d, tiers=[{"who": ["nobody"]}]),
+         "option 'similarity_search': undefined group 'nobody'")
+    _bad(lambda d: _option(d, on_forbidden="nope"),
+         "option 'similarity_search': on_forbidden: undefined enrollment 'nope'")
+    _bad(lambda d: _option(d, on_forbidden=[]), "on_forbidden list must not be empty")
+    _bad(lambda d: _option(d, tiers=[{"who": "anonymous"}, {"who": ["users"]}]),
+         "option 'similarity_search': the anonymous tier must be last")
+    _bad(lambda d: _option(d, tiers=[
+        {"who": "anonymous", "rate_limit": {"per_minute": 1, "key": "identity"}}]),
+        "option 'similarity_search': `key: identity` cannot be used")
+    _bad(lambda d: _routes(d)["/v2/query"].update(
+        options={"Similarity-Search": {"tiers": [{"who": ["users"]}]}}), "option name")
+    _bad(lambda d: _routes(d)["/healthz"].update(
+        options={"x": {"tiers": [{"who": ["users"]}]}}), "public route takes no tiers")
+
+
+def test_bind_routes_checks_option_names_against_declared():
+    doc = base_auth_doc()
+    _option(doc)
+    cfg = parse_auth_config(doc)
+    cfg.bind_routes(APP_ROUTES, {"/v2/query": {"similarity_search"}})
+    cfg.bind_routes(APP_ROUTES)  # no declarations given: names are not checked
+    with pytest.raises(
+        AuthConfigError, match=r"'/v2/query'.*similarity_search.*supported here: none"
+    ):
+        cfg.bind_routes(APP_ROUTES, {})
+    with pytest.raises(AuthConfigError, match="supported here: other"):
+        cfg.bind_routes(APP_ROUTES, {"/v2/query": {"other"}, "/v1/query": {"similarity_search"}})
+
+
+def test_option_enrollment_resolution():
+    doc = base_auth_doc()
+    doc["enrollments"]["member"]["url"] = "https://e.test/join?g={groups}&r={route}"
+    _routes(doc)["/v2/query"]["on_forbidden"] = "member"
+    _option(doc, tiers=[{"who": ["admins"]}])
+    cfg = parse_auth_config(doc)
+    entry = cfg.entry_for("/v2/query", "POST")
+    # falls back to the route's flow; {groups} is the option's groups
+    flow = cfg.option_forbidden_enrollment(entry, "similarity_search", frozenset(), "/v2/query")
+    assert flow.name == "member"
+    assert flow.url == "https://e.test/join?g=admins&r=%2Fv2%2Fquery"
+
+    _option(doc, tiers=[{"who": ["admins"]}],
+            on_forbidden=[{"who": ["users"], "enrollment": "admin"}, {"enrollment": "inactive"}])
+    cfg = parse_auth_config(doc)
+    entry = cfg.entry_for("/v2/query", "POST")
+    pick = lambda groups: cfg.option_forbidden_enrollment(  # noqa: E731
+        entry, "similarity_search", frozenset(groups), "/v2/query").name
+    assert pick({"users"}) == "admin"
+    assert pick(set()) == "inactive"

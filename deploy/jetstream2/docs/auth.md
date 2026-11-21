@@ -358,6 +358,7 @@ specific patterns before general ones.
 | `device_login_url` | `device_flow.verification_url_template` | URL template for the login link printed on this route; must contain `{user_code}` |
 | `anonymous_hint` | none | a flow name |
 | `tiers` | required unless `public` | ordered list of tiers |
+| `options` | none | per-option controls, keyed by option name (see "Route options") |
 
 **Path patterns** are matched against the FastAPI route *template*, not the
 request path: `/v1/uploads/{ingestion_id}/complete` is the text being matched,
@@ -496,6 +497,74 @@ source".
 | `max_pending_per_ip` | `2` | > 0. Pending logins per client IP. |
 | `starts_per_minute_per_ip` | `5` | > 0. New logins per client IP per minute. |
 
+### Route options
+
+Some routes have an opt-in feature that costs far more than the plain request.
+`options:` gives such a feature its own tiers and limits, separate from the
+route's. Today there is one: `similarity_search` on `/v2/query` (the
+`"similarity_search": true` request flag).
+
+```yaml
+- match: {path: /v2/query}
+  on_no_credential: device_flow
+  tiers:
+    - who: [users]
+      rate_limit: {per_minute: 600, key: identity}
+  options:
+    similarity_search:
+      on_forbidden: member            # optional
+      tiers:
+        - who: [admins]
+          rate_limit: none
+        - who: [users]
+          rate_limit: {per_minute: 30, burst: 10, key: identity}
+          concurrency: {max_in_flight: 1, key: identity}
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `tiers` | required, non-empty | ordered list of tiers, same keys and rules as a route's tiers |
+| `on_forbidden` | the route's `on_forbidden` | a flow name or rule list, same forms as on a route; `{groups}` in the flow URL is the option's groups |
+
+How it is applied:
+
+- **The route comes first.** The entry's own keys decide who the caller is
+  (credential, device login, outage behaviour) and the route's tier and limits
+  apply to every request, flagged or not. A caller the route refuses never
+  reaches the option.
+- **Then the option's tiers** are tried in order against that same caller.
+  The first one satisfied decides the option's limits.
+- **No tier satisfied: 403** `forbidden`, with `"option": "<name>"` and the
+  enrollment flow in the body. This is decided as soon as the flag is set and
+  before any lookup, so the answer never depends on whether the sequence
+  happens to be cached. A caller with no credential on a route with an
+  anonymous tier gets the same 403; `?auth=device` signs them in.
+- **Limits are charged only when the feature actually runs.** For
+  `similarity_search` that is an exact miss; a flagged request answered by an
+  exact hit costs nothing against the option. Over the rate limit: 429
+  `rate_limited` with `Retry-After` and `"option"` in the body. Over the
+  concurrency cap: 429 with `Retry-After: 1`. The cap is held for the search
+  itself, not the whole request.
+- **Separate buckets.** Option limits are counted per entry, per option, per
+  option tier, per key value. They never share a bucket with the route's own
+  limits, and a flagged request counts against both.
+- A tier with `stale_claims: deny` that would otherwise admit a caller whose
+  claims could not be revalidated answers 503 `idp_unavailable`, not 403.
+- Option answers do not carry `X-RateLimit-Remaining`; that header describes
+  the route's own bucket.
+
+**No block means no extra control**: the feature is open to everyone the
+route admits, exactly as before `options:` existed.
+
+**Modes.** `enabled: false` applies nothing. In `monitor` nothing is refused
+or limited; what would have been is counted (see "Metrics") and logged as
+`auth(monitor): would refuse route=... option=...`.
+
+**Names are checked at startup.** An option name is valid only on an entry
+that matches a route whose handler supports it; anything else stops the api
+(see "Startup validation"). In the code, a handler supports an option by
+declaring `Depends(option_gate("<name>"))` (`app/auth/access.py`).
+
 ### Startup validation
 
 The api refuses to start, with an error that names the problem, when any of
@@ -510,8 +579,11 @@ File content:
   undefined group;
 - `default_enrollment`, `on_forbidden` or `anonymous_hint` naming an undefined
   flow;
-- a non-public route without `tiers`; a public route with tiers or auth
-  options;
+- a non-public route without `tiers`; a public route with tiers, auth
+  options or an `options:` block;
+- an `options:` entry with no tiers, with a name that is not lower-case
+  letters, digits and `_`, or breaking any tier, group or `on_forbidden` rule
+  in this list;
 - more than one anonymous tier on a route, or an anonymous tier that is not
   last; `key: identity` on an anonymous tier;
 - `on_no_credential: anonymous`, `on_idp_unavailable: anonymous` or
@@ -533,6 +605,12 @@ Route coverage, checked against the routes the app actually mounts:
   only mounted in some configurations: `/metrics` exists only while
   `METRICS_ENABLED=true`, `/.well-known/jwks.json` only for self-signing token
   issuers.
+
+- **Every `options:` name must be supported by a route its entry matches.**
+  A misspelled option name would otherwise leave the feature open while the
+  file reads as if it were restricted. The error names the entry, the unknown
+  name and the names supported there. The file checker cannot see this; it is
+  checked when the api starts.
 
 The coverage check runs in every mode, including `enabled: false`. It covers
 the API's own routes. FastAPI's `/docs`, `/redoc` and `/openapi.json` are not
@@ -593,6 +671,34 @@ and the anonymous tier must be last.
 
 Callers admitted by the new tier are no longer served by the anonymous tier,
 so they stop receiving the anonymous hint.
+
+### Restrict or limit `similarity_search` separately from `/v2/query`
+
+Keep `/v2/query` open to every member at its current limits, but let a member
+run at most one similarity search at a time and 30 a minute, with no limit
+for admins:
+
+```diff
+   - match: {path: /v2/query}
+     ...
+     tiers:
+       - who: [users]
+         ...
++    options:
++      similarity_search:
++        tiers:
++          - who: [admins]
++            rate_limit: none
++          - who: [users]
++            rate_limit: {per_minute: 30, burst: 10, key: identity}
++            concurrency: {max_in_flight: 1, key: identity}
++            stale_claims: allow
+```
+
+To make it admins-only instead, keep just the first tier: a member who sets
+the flag then gets 403 while their plain queries keep working. To undo
+either, delete the `options:` block. Run it under `enforcement: monitor`
+first to see how much traffic the numbers would refuse.
 
 ### Change the anonymous rate limit
 
@@ -1053,6 +1159,13 @@ All on the api's `/metrics` (scraped at `api:8000`, blocked at the edge).
 `route` is always the route template, and `tier` is the zero-based index of
 the tier within its `routes:` entry, or `none`. Nothing is labelled by `sub`,
 requester, IP or token hash.
+
+Route options reuse the tier and limit metrics with `route` set to
+`<template>#<option>`, e.g. `/v2/query#similarity_search`, and `tier` the
+index within the option's tiers. There `af3cache_access_tier_total` with
+`tier="none"` counts flagged requests no option tier admitted (refused in
+`enforce`, let through in `monitor`). Nothing is recorded for an option with
+no block.
 
 | Metric | Labels | Answers |
 |---|---|---|

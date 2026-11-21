@@ -2,13 +2,15 @@
 
 Issuer (CILogon), named group rules, enrollment flows, and one entry per route
 pattern listing ordered access tiers with their accepted credentials, rate and
-concurrency limits, device-flow behaviour and outage behaviour. Reference and
+concurrency limits, device-flow behaviour and outage behaviour, plus optional per-option controls
+(`options:`) for opt-in request features. Reference and
 examples: deploy/jetstream2/auth.yaml.example, deploy/jetstream2/docs/auth.md.
 
 Loaded once at app construction (same pattern as app/core/namespaces.py). The
 file is MANDATORY: a missing or invalid file stops the container. So does a
 route no entry covers, so a route added later cannot ship unprotected, and an
-entry that matches no route, so a typo cannot silently protect nothing.
+entry that matches no route or an option name no route supports, so a typo
+cannot silently protect nothing.
 
 Check a file without starting the app:
 
@@ -19,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import string
 import sys
 from collections.abc import Iterable, Mapping
@@ -44,6 +47,7 @@ CredentialType = Literal["bearer", "device", "api_key", "admin_key"]
 BUILTIN_WHO = ("anonymous", "authenticated")
 _ENROLLMENT_PLACEHOLDERS = frozenset({"route", "groups"})
 _DEVICE_PLACEHOLDERS = frozenset({"user_code", "route", "groups"})
+_OPTION_NAME = re.compile(r"[a-z][a-z0-9_]*")
 
 
 class AuthConfigError(ValueError):
@@ -220,6 +224,63 @@ class ForbiddenRule(BaseModel):
     enrollment: str
 
 
+def _check_tiers(where: str, tiers: list[Tier]) -> list[int]:
+    """Rules every ordered tier list obeys. Returns the anonymous tier's
+    index as a 0- or 1-element list."""
+    anon = [i for i, t in enumerate(tiers) if t.is_anonymous]
+    if len(anon) > 1:
+        raise ValueError(f"{where}: more than one anonymous tier")
+    if anon and anon[0] != len(tiers) - 1:
+        raise ValueError(
+            f"{where}: the anonymous tier must be last (it matches every caller)"
+        )
+    for t in tiers:
+        if t.is_anonymous:
+            for lim in (t.rate_limit, t.concurrency):
+                if lim is not None and lim.key == "identity":
+                    raise ValueError(
+                        f"{where}: `key: identity` cannot be used on the anonymous tier"
+                    )
+    return anon
+
+
+def _check_forbidden(where: str, on_forbidden: str | list[ForbiddenRule] | None) -> None:
+    if not isinstance(on_forbidden, list):
+        return
+    if not on_forbidden:
+        raise ValueError(f"{where}: on_forbidden list must not be empty")
+    for r in on_forbidden[:-1]:
+        if not r.who:
+            raise ValueError(f"{where}: only the last on_forbidden rule may omit `who`")
+    if on_forbidden[-1].who:
+        raise ValueError(f"{where}: on_forbidden must end with a fallback rule (no `who`)")
+
+
+def _accepted_groups(tiers: list[Tier]) -> list[str]:
+    out: list[str] = []
+    for t in tiers:
+        for g in t.group_names:
+            if g not in out:
+                out.append(g)
+    return out
+
+
+class RouteOption(BaseModel):
+    """Extra controls for one opt-in feature of a route (a request flag such
+    as /v2/query's `similarity_search`). The route entry still decides who the
+    caller is; these tiers are then tried against that caller, on top of the
+    route's own tier and limits, with their own limit buckets."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    on_forbidden: str | list[ForbiddenRule] | None = None
+    tiers: list[Tier] = Field(min_length=1)
+
+    @property
+    def accepted_groups(self) -> list[str]:
+        return _accepted_groups(self.tiers)
+
+
 class RouteEntry(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -232,6 +293,17 @@ class RouteEntry(BaseModel):
     device_login_url: str | None = None
     anonymous_hint: str | None = None
     tiers: list[Tier] = []
+    options: dict[str, RouteOption] = {}
+
+    @field_validator("options")
+    @classmethod
+    def _option_names(cls, v: dict[str, RouteOption]) -> dict[str, RouteOption]:
+        for name in v:
+            if not _OPTION_NAME.fullmatch(name):
+                raise ValueError(
+                    f"option name {name!r} must be lower-case letters, digits and '_'"
+                )
+        return v
 
     @field_validator("on_idp_unavailable", mode="before")
     @classmethod
@@ -250,25 +322,15 @@ class RouteEntry(BaseModel):
     def _shape(self) -> RouteEntry:
         where = f"route {self.match.path!r}"
         if self.public:
-            if self.tiers or self.on_forbidden or self.anonymous_hint or self.device_login_url:
+            if (
+                self.tiers or self.on_forbidden or self.anonymous_hint
+                or self.device_login_url or self.options
+            ):
                 raise ValueError(f"{where}: a public route takes no tiers or auth options")
             return self
         if not self.tiers:
             raise ValueError(f"{where}: needs `tiers:` (or `public: true`)")
-        anon = [i for i, t in enumerate(self.tiers) if t.is_anonymous]
-        if len(anon) > 1:
-            raise ValueError(f"{where}: more than one anonymous tier")
-        if anon and anon[0] != len(self.tiers) - 1:
-            raise ValueError(
-                f"{where}: the anonymous tier must be last (it matches every caller)"
-            )
-        for t in self.tiers:
-            if t.is_anonymous:
-                for lim in (t.rate_limit, t.concurrency):
-                    if lim is not None and lim.key == "identity":
-                        raise ValueError(
-                            f"{where}: `key: identity` cannot be used on the anonymous tier"
-                        )
+        anon = _check_tiers(where, self.tiers)
         if self.on_no_credential == "anonymous" and not anon:
             raise ValueError(f"{where}: on_no_credential: anonymous needs an anonymous tier")
         if self.on_idp_unavailable == "anonymous" and not anon:
@@ -279,18 +341,10 @@ class RouteEntry(BaseModel):
             raise ValueError(
                 f"{where}: on_no_credential: device_flow needs a tier accepting `device`"
             )
-        if isinstance(self.on_forbidden, list):
-            if not self.on_forbidden:
-                raise ValueError(f"{where}: on_forbidden list must not be empty")
-            for r in self.on_forbidden[:-1]:
-                if not r.who:
-                    raise ValueError(
-                        f"{where}: only the last on_forbidden rule may omit `who`"
-                    )
-            if self.on_forbidden[-1].who:
-                raise ValueError(
-                    f"{where}: on_forbidden must end with a fallback rule (no `who`)"
-                )
+        _check_forbidden(where, self.on_forbidden)
+        for name, opt in self.options.items():
+            _check_tiers(f"{where} option {name!r}", opt.tiers)
+            _check_forbidden(f"{where} option {name!r}", opt.on_forbidden)
         return self
 
     @property
@@ -306,12 +360,7 @@ class RouteEntry(BaseModel):
 
     @property
     def accepted_groups(self) -> list[str]:
-        out: list[str] = []
-        for t in self.tiers:
-            for g in t.group_names:
-                if g not in out:
-                    out.append(g)
-        return out
+        return _accepted_groups(self.tiers)
 
 
 class Enrollment(BaseModel):
@@ -399,17 +448,25 @@ class AuthFile(BaseModel):
         need_flow(self.default_enrollment, "default_enrollment")
         if not self.routes:
             raise ValueError("routes must not be empty")
+        def need_forbidden(on_forbidden: str | list[ForbiddenRule] | None, where: str) -> None:
+            if isinstance(on_forbidden, str):
+                need_flow(on_forbidden, f"{where}: on_forbidden")
+            elif isinstance(on_forbidden, list):
+                for fr in on_forbidden:
+                    need_flow(fr.enrollment, f"{where}: on_forbidden")
+                    need_groups(fr.who or [], f"{where}: on_forbidden")
+
         for r in self.routes:
             where = f"route {r.match.path!r}"
             for t in r.tiers:
                 need_groups(t.group_names, where)
             need_flow(r.anonymous_hint, f"{where}: anonymous_hint")
-            if isinstance(r.on_forbidden, str):
-                need_flow(r.on_forbidden, f"{where}: on_forbidden")
-            elif isinstance(r.on_forbidden, list):
-                for fr in r.on_forbidden:
-                    need_flow(fr.enrollment, f"{where}: on_forbidden")
-                    need_groups(fr.who or [], f"{where}: on_forbidden")
+            need_forbidden(r.on_forbidden, where)
+            for name, opt in r.options.items():
+                owhere = f"{where} option {name!r}"
+                for t in opt.tiers:
+                    need_groups(t.group_names, owhere)
+                need_forbidden(opt.on_forbidden, owhere)
         for u in self.upload_sources:
             need_groups(u.who, f"upload_sources {u.source!r}")
         return self
@@ -497,15 +554,22 @@ class AuthConfig:
         return None
 
     def bind_routes(
-        self, routes: Iterable[tuple[str, Iterable[str]]]
+        self,
+        routes: Iterable[tuple[str, Iterable[str]]],
+        declared_options: Mapping[str, Iterable[str]] | None = None,
     ) -> dict[tuple[str, str], RouteEntry]:
         """Resolve every (route template, method) of the app to its entry.
 
-        Raises AuthConfigError naming each uncovered route and each
-        non-optional entry that matched nothing."""
+        `declared_options` maps a route template to the option names its
+        handler gates (app/auth/access.py `option_gate`). When given, an
+        `options:` name that no route bound to its entry declares is an error.
+
+        Raises AuthConfigError naming each uncovered route, each non-optional
+        entry that matched nothing, and each undeclared option."""
         bound: dict[tuple[str, str], RouteEntry] = {}
         uncovered: list[str] = []
         used: set[int] = set()
+        declared: dict[int, set[str]] = {}
         for path, methods in routes:
             for method in sorted(m.upper() for m in methods):
                 entry = self.entry_for(path, method)
@@ -514,6 +578,10 @@ class AuthConfig:
                     continue
                 bound[(path, method)] = entry
                 used.add(id(entry))
+                if declared_options is not None:
+                    declared.setdefault(id(entry), set()).update(
+                        declared_options.get(path, ())
+                    )
         problems: list[str] = []
         if uncovered:
             problems.append(
@@ -527,15 +595,27 @@ class AuthConfig:
                 "`routes:` entr(ies) matching no route (typo? shadowed by an earlier "
                 "entry? else mark `optional: true`): " + ", ".join(dead)
             )
+        if declared_options is not None:
+            for e in self.file.routes:
+                if id(e) not in used:
+                    continue
+                known = declared.get(id(e), set())
+                unknown = sorted(set(e.options) - known)
+                if unknown:
+                    problems.append(
+                        f"route {e.match.path!r}: `options:` name(s) no matching route "
+                        f"supports (typo?): {', '.join(unknown)}; supported here: "
+                        f"{', '.join(sorted(known)) or 'none'}"
+                    )
         if problems:
             raise AuthConfigError(f"{self.source or 'auth config'}: " + "; ".join(problems))
         return bound
 
     # -- enrollment / hint / device link resolution --
 
-    def _resolve_flow(self, name: str | None, entry: RouteEntry, route: str) -> (
-        ResolvedEnrollment | None
-    ):
+    def _resolve_flow(
+        self, name: str | None, entry: RouteEntry | RouteOption, route: str
+    ) -> ResolvedEnrollment | None:
         if name is None:
             return None
         flow = self.file.enrollments[name]
@@ -545,22 +625,33 @@ class AuthConfig:
             message=flow.message,
         )
 
+    def _forbidden_flow(
+        self, on_forbidden: str | list[ForbiddenRule] | None, groups: frozenset[str]
+    ) -> str | None:
+        if isinstance(on_forbidden, list):
+            for rule in on_forbidden:
+                if not rule.who or any(g in groups for g in rule.who):
+                    return rule.enrollment
+            return None
+        if isinstance(on_forbidden, str):
+            return on_forbidden
+        return self.file.default_enrollment
+
     def forbidden_enrollment(
         self, entry: RouteEntry, groups: frozenset[str], route: str
     ) -> ResolvedEnrollment | None:
         """The flow to show a valid but refused caller on this route."""
-        name: str | None
-        if isinstance(entry.on_forbidden, list):
-            name = None
-            for rule in entry.on_forbidden:
-                if not rule.who or any(g in groups for g in rule.who):
-                    name = rule.enrollment
-                    break
-        elif isinstance(entry.on_forbidden, str):
-            name = entry.on_forbidden
-        else:
-            name = self.file.default_enrollment
-        return self._resolve_flow(name, entry, route)
+        return self._resolve_flow(self._forbidden_flow(entry.on_forbidden, groups), entry, route)
+
+    def option_forbidden_enrollment(
+        self, entry: RouteEntry, option: str, groups: frozenset[str], route: str
+    ) -> ResolvedEnrollment | None:
+        """The flow to show a caller the route admits but the option refuses.
+        The option's own `on_forbidden`, else the route's; `{groups}` is the
+        option's groups."""
+        opt = entry.options[option]
+        on_forbidden = opt.on_forbidden if opt.on_forbidden is not None else entry.on_forbidden
+        return self._resolve_flow(self._forbidden_flow(on_forbidden, groups), opt, route)
 
     def anonymous_hint(self, entry: RouteEntry, route: str) -> ResolvedEnrollment | None:
         return self._resolve_flow(entry.anonymous_hint, entry, route)
@@ -661,7 +752,13 @@ def _main(argv: list[str]) -> int:
                 (t.who if isinstance(t.who, str) else "|".join(t.who)) for t in r.tiers
             )
         print(f"  {methods:8} {r.match.path:32} {desc}")
-    print("  note: route coverage is checked against the app at startup, not here")
+        for name, opt in r.options.items():
+            odesc = " > ".join(
+                (t.who if isinstance(t.who, str) else "|".join(t.who)) for t in opt.tiers
+            )
+            print(f"  {'':8} {'  option ' + name:32} {odesc}")
+    print("  note: route coverage and option names are checked against the app at "
+          "startup, not here")
     return 0
 
 

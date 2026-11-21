@@ -17,6 +17,12 @@ Three modes, all from auth.yaml:
                        counted and logged, never applied.
   enforcement: enforce The policy applies.
 
+A route entry may also carry `options:`, extra tiers for one opt-in request
+feature (e.g. /v2/query's `similarity_search`). Those cannot be decided here:
+whether the caller asked for the feature is only known once the body has been
+validated. The handler declares `Depends(option_gate("<name>"))` and asks the
+resulting `OptionGrant`; see the "route options" section below.
+
 Credential order when a request carries more than one: a CILogon bearer token
 is tried first (it carries a verified identity); if it does not get the caller
 in and a valid key is also present, the key is tried.
@@ -29,7 +35,8 @@ import hmac
 import logging
 import math
 import time
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Annotated, Any
 
@@ -52,7 +59,13 @@ from app.auth.principal import (
     derive_requester,
 )
 from app.auth.token_cache import TokenCache, TokenState
-from app.core.auth_config import AuthConfig, ResolvedEnrollment, RouteEntry, Tier
+from app.core.auth_config import (
+    AuthConfig,
+    ResolvedEnrollment,
+    RouteEntry,
+    RouteOption,
+    Tier,
+)
 from app.core.config import Settings, get_settings
 from app.core.errors import (
     AppError,
@@ -163,8 +176,9 @@ class AuthRuntime:
 
     def bind(self, app: FastAPI) -> None:
         """Resolve every API route to its auth.yaml entry. Raises
-        AuthConfigError for an uncovered route or a dead entry."""
-        self.bound = self.config.bind_routes(_api_routes(app))
+        AuthConfigError for an uncovered route, a dead entry, or an
+        `options:` name no route under its entry gates."""
+        self.bound = self.config.bind_routes(_api_routes(app), _declared_options(app))
 
     def entry_for(self, request: Request) -> tuple[RouteEntry | None, str]:
         route = request.scope.get("route")
@@ -180,6 +194,25 @@ def _api_routes(app: FastAPI) -> Iterable[tuple[str, set[str]]]:
     # Only APIRoutes: FastAPI's own /docs, /redoc and /openapi.json are plain
     # Starlette routes, carry no data, and are not subject to the policy.
     return [(r.path, set(r.methods or ())) for r in app.routes if isinstance(r, APIRoute)]
+
+
+def _declared_options(app: FastAPI) -> dict[str, set[str]]:
+    """Route template -> option names its handler gates, read off each
+    route's dependency tree (every `Depends(option_gate(...))`)."""
+
+    def walk(dependant: Any) -> Iterator[str]:
+        for dep in dependant.dependencies:
+            if isinstance(dep.call, OptionGate):
+                yield dep.call.name
+            yield from walk(dep)
+
+    out: dict[str, set[str]] = {}
+    for r in app.routes:
+        if isinstance(r, APIRoute):
+            names = set(walk(r.dependant))
+            if names:
+                out.setdefault(r.path, set()).update(names)
+    return out
 
 
 def get_auth_runtime(request: Request) -> AuthRuntime:
@@ -249,7 +282,9 @@ class _Selection:
     stale_blocked: bool = False  # a tier would admit, but refuses stale claims
 
 
-def select_tier(entry: RouteEntry, principal: Principal, kinds: frozenset[str]) -> _Selection:
+def select_tier(
+    entry: RouteEntry | RouteOption, principal: Principal, kinds: frozenset[str]
+) -> _Selection:
     stale_blocked = False
     for i, tier in enumerate(entry.tiers):
         if tier.is_anonymous:
@@ -472,12 +507,14 @@ def _with(p: Principal, **changes: Any) -> Principal:
 # --- limits ---------------------------------------------------------------------
 
 
-def _limit_key(entry: RouteEntry, tier_index: int, kind: str, principal: Principal,
+def _limit_key(scope: str, tier_index: int, kind: str, principal: Principal,
                request: Request) -> str:
+    """`scope` is the entry's path pattern, or "<pattern>#<option>" for an
+    option's own buckets."""
     who = (
         principal.identity if kind == "identity" else None
     ) or ip_key(request.client.host if request.client else None)
-    return f"{entry.match.path}|{tier_index}|{who}"
+    return f"{scope}|{tier_index}|{who}"
 
 
 def _notice(hint: ResolvedEnrollment | None) -> dict[str, str] | None:
@@ -504,7 +541,7 @@ def _apply_limits(
     if tier.rate_limit is not None:
         rl = tier.rate_limit
         d = runtime.rate.check(
-            _limit_key(entry, principal.tier, rl.key, principal, request),
+            _limit_key(entry.match.path, principal.tier, rl.key, principal, request),
             rl.per_minute, rl.burst,
         )
         if d.allowed:
@@ -535,7 +572,7 @@ def _apply_limits(
     held: str | None = None
     if tier.concurrency is not None:
         c = tier.concurrency
-        key = _limit_key(entry, principal.tier, c.key, principal, request)
+        key = _limit_key(entry.match.path, principal.tier, c.key, principal, request)
         if runtime.concurrency.acquire(key, c.max_in_flight):
             held = key
         else:
@@ -630,6 +667,7 @@ async def enforce_access(
             request, runtime, entry, route_path, token, api_key, settings
         )
         principal = decision.principal
+        request.state.auth_kinds = decision.kinds
         if monitor and gate and (
             principal.tier is None or entry.tiers[principal.tier].is_anonymous
         ):
@@ -694,6 +732,165 @@ def access_notice(request: Request) -> dict[str, str] | None:
 
 
 AccessNotice = Annotated[dict[str, str] | None, Depends(access_notice)]
+
+
+# --- route options ----------------------------------------------------------------
+
+
+class OptionGate:
+    """Dependency that hands a handler the `OptionGrant` for one named option.
+    Its presence in a route's signature is also the declaration that the route
+    supports the option: `AuthRuntime.bind` refuses an auth.yaml `options:`
+    name no route under that entry gates."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def __call__(self, request: Request) -> OptionGrant:
+        return OptionGrant(request, self.name)
+
+
+def option_gate(name: str) -> OptionGate:
+    """`grant: OptionGrant = Depends(option_gate("similarity_search"))`"""
+    return OptionGate(name)
+
+
+class OptionGrant:
+    """Per-request access to one option of the route (auth.yaml
+    `routes[].options.<name>`), on top of what `enforce_access` already
+    decided for the route itself.
+
+        grant.authorize()     as soon as the caller is known to want the
+                              option: 403 unless one of the option's tiers
+                              admits them. Charges nothing.
+        with grant.use(): ... around the work the option stands for: the
+                              admitting tier's rate limit (429) and
+                              concurrency cap (429), held for the block.
+
+    Nothing applies, and nothing is counted, when auth.yaml is disabled or
+    the entry has no block for the option: the route's own policy is then
+    the only control. In monitor mode refusals are counted and logged,
+    never applied."""
+
+    def __init__(self, request: Request, name: str) -> None:
+        self._request = request
+        self.name = name
+        self._checked = False
+        self._tier: int | None = None
+
+    @property
+    def _context(self) -> tuple[AuthRuntime, RouteEntry | None, str]:
+        runtime: AuthRuntime = self._request.app.state.auth
+        entry, route_path = runtime.entry_for(self._request)
+        return runtime, entry, route_path
+
+    def authorize(self) -> None:
+        if self._checked:
+            return
+        self._checked = True
+        runtime, entry, route_path = self._context
+        config = runtime.config
+        if not config.enabled or entry is None or self.name not in entry.options:
+            return
+        option = entry.options[self.name]
+        label = f"{route_path}#{self.name}"
+        principal = current_principal(self._request)
+        kinds: frozenset[str] = getattr(self._request.state, "auth_kinds", frozenset())
+        if not kinds and principal.method in (API_KEY, ADMIN_KEY):
+            kinds = frozenset({principal.method})
+
+        sel = select_tier(option, principal, kinds)
+        if sel.tier is not None:
+            self._tier = sel.tier
+            record_access_tier(label, sel.tier)
+            return
+
+        record_access_tier(label, None)
+        error: AppError
+        if sel.stale_blocked:
+            # A tier would admit, but refuses claims that could not be
+            # revalidated: an outage, not "not authorized".
+            error = _idp_unavailable()
+        else:
+            flow = config.option_forbidden_enrollment(
+                entry, self.name, principal.groups, route_path
+            )
+            extra: dict[str, Any] = {"option": self.name}
+            message = f"Not authorized to use '{self.name}' on this route."
+            if flow is not None:
+                extra["enrollment"] = flow.as_dict()
+                message = f"{message} {flow.message} {flow.url}"
+            error = Forbidden(message, extra=extra)
+        if config.monitor:
+            record_auth(principal.method, "would_reject")
+            log.info(
+                "auth(monitor): would refuse route=%s option=%s code=%s",
+                route_path, self.name, error.code,
+            )
+            return
+        log.info(
+            "auth: option refused route=%s option=%s code=%s sub=%s requester=%s groups=%s",
+            route_path, self.name, error.code, principal.sub, principal.requester,
+            ",".join(sorted(principal.groups)) or "-",
+        )
+        raise error
+
+    @contextmanager
+    def use(self) -> Iterator[None]:
+        self.authorize()
+        held: str | None = None
+        if self._tier is not None:
+            held = self._charge(self._tier)
+        try:
+            yield
+        finally:
+            if held is not None:
+                self._context[0].concurrency.release(held)
+
+    def _charge(self, tier_index: int) -> str | None:
+        """Rate limit, then concurrency cap, in the option's own buckets.
+        Returns the concurrency key acquired, or None."""
+        runtime, entry, route_path = self._context
+        assert entry is not None
+        tier = entry.options[self.name].tiers[tier_index]
+        monitor = runtime.config.monitor
+        principal = current_principal(self._request)
+        label = f"{route_path}#{self.name}"
+        scope = f"{entry.match.path}#{self.name}"
+
+        if tier.rate_limit is not None:
+            rl = tier.rate_limit
+            d = runtime.rate.check(
+                _limit_key(scope, tier_index, rl.key, principal, self._request),
+                rl.per_minute, rl.burst,
+            )
+            if d.allowed:
+                record_rate_limit(label, tier_index, "allowed")
+            elif monitor:
+                record_rate_limit(label, tier_index, "would_limit")
+            else:
+                record_rate_limit(label, tier_index, "limited")
+                retry = max(1, math.ceil(d.retry_after))
+                raise RateLimited(
+                    f"Rate limit for '{self.name}' reached; retry in {retry} s.",
+                    extra={"retry_after": retry, "option": self.name},
+                    headers={"Retry-After": str(retry)},
+                )
+
+        if tier.concurrency is not None:
+            c = tier.concurrency
+            key = _limit_key(scope, tier_index, c.key, principal, self._request)
+            if runtime.concurrency.acquire(key, c.max_in_flight):
+                return key
+            record_concurrency_reject(label, tier_index)
+            if not monitor:
+                raise RateLimited(
+                    f"Too many '{self.name}' requests in flight "
+                    f"(limit {c.max_in_flight}); retry shortly.",
+                    extra={"retry_after": 1, "option": self.name},
+                    headers={"Retry-After": "1"},
+                )
+        return None
 
 
 def verified_upload_identity(

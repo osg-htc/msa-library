@@ -95,6 +95,22 @@ routes:
         rate_limit: {per_minute: 600, key: identity}
         concurrency: {max_in_flight: 4, key: identity}
         stale_claims: allow
+    # Separate controls for one opt-in request feature, on top of the tiers
+    # above (docs/auth.md, "Route options"). Without a block the feature is
+    # open to everyone the route admits. Not admitted by any option tier: 403
+    # whenever the flag is set. The option's limits have their own buckets and
+    # are charged only when a search actually runs (an exact miss): 429.
+    # The numbers below are placeholders; choose them before uncommenting.
+    # options:
+    #   similarity_search:
+    #     on_forbidden: member              # optional; default: the route's
+    #     tiers:
+    #       - who: [admins]
+    #         rate_limit: none
+    #       - who: [users]
+    #         rate_limit: {per_minute: 30, burst: 10, key: identity}
+    #         concurrency: {max_in_flight: 1, key: identity}
+    #         stale_claims: allow
 
   - match: {path: "/v1/uploads/**"}
     on_no_credential: device_flow

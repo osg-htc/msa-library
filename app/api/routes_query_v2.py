@@ -10,6 +10,11 @@ the v2 schemas fold back into v1 and this module goes away.
 
 Similarity is never consulted for an exact hit, for batch `seq_hashes`
 requests, or when the flag is absent -- those behave exactly like v1.
+
+The flag can have its own access tiers and limits, separate from the route's
+(auth.yaml `routes[].options.similarity_search`): a caller the option does not
+admit gets 403 whenever the flag is set, hit or miss; the option's rate limit
+and concurrency cap are charged only when a search actually runs.
 """
 
 from __future__ import annotations
@@ -21,7 +26,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy import text
 
 from app.api.routes_query import _QUERY_METRIC_BUMP_SQL
-from app.auth.access import AccessNotice
+from app.auth.access import AccessNotice, OptionGrant, option_gate
 from app.auth.device_route import PolicyRoute
 from app.core.metrics import QUERY_INFLIGHT, record_query
 from app.schemas.query_v2 import (
@@ -38,6 +43,8 @@ from app.services.similarity import SimilarityServiceBase
 log = logging.getLogger("af3cache.query")
 # Access is set in auth.yaml (members only once enforced).
 router = APIRouter(prefix="/v2", tags=["query"], route_class=PolicyRoute)
+# Declares that this route supports auth.yaml `options.similarity_search`.
+_similarity_gate = option_gate("similarity_search")
 
 
 def _hit_from_row(r: LookupRow, similarity: SimilarityStats | None = None) -> QueryHitV2:
@@ -64,7 +71,12 @@ async def query_v2(
     notice: AccessNotice,
     svc: SequenceService = Depends(get_sequence_service),
     similarity: SimilarityServiceBase = Depends(get_similarity_service),
+    similarity_access: OptionGrant = Depends(_similarity_gate),
 ) -> QueryResponseV2:
+    if req.similarity_search:
+        # Before any work, and regardless of whether the exact lookup will
+        # hit: "may this caller use the option" must not depend on the data.
+        similarity_access.authorize()
     QUERY_INFLIGHT.inc()
     try:
         # ---- verbatim from /v1/query -------------------------------------
@@ -108,7 +120,8 @@ async def query_v2(
         }
         if req.similarity_search and expected_seq is not None and not grouped[order[0]]:
             h = order[0]
-            sim_hits = await similarity.query_similarity(expected_seq)
+            with similarity_access.use():
+                sim_hits = await similarity.query_similarity(expected_seq)
             if sim_hits:
                 # Same metadata path as exact hits: active/enabled/idle/source
                 # filters and the access bump all apply to the neighbours.

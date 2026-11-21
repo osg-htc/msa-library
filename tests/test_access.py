@@ -693,3 +693,196 @@ async def test_monitor_and_disabled_never_open_a_key_gated_path(client, install_
         install_auth(doc)
         assert (await client.get("/v1/admin/config")).status_code == 401, top
         assert (await client.get("/v1/admin/config", headers=ADMIN_KEY)).status_code == 200, top
+
+
+# --- route options (/v2/query similarity_search) ---------------------------------
+
+SIM = {**Q, "similarity_search": True}
+SIM_ROUTE = "/v2/query#similarity_search"
+
+
+@pytest.fixture
+def similarity_stub():
+    from app.main import app
+    from app.services.deps import get_similarity_service
+    from app.services.similarity.service import StubSimilarityService
+
+    s = StubSimilarityService()
+    app.dependency_overrides[get_similarity_service] = lambda: s
+    yield s
+    app.dependency_overrides.pop(get_similarity_service, None)
+
+
+def _with_option(tiers: list[dict], *, doc: dict | None = None, **option) -> dict:
+    doc = doc or base_auth_doc()
+    _route(doc, "/v2/query")["options"] = {"similarity_search": {"tiers": tiers, **option}}
+    return doc
+
+
+async def test_option_without_a_block_follows_the_route(
+    client, install_auth, fake_cilogon, similarity_stub
+):
+    runtime = install_auth()
+    r = await client.post("/v2/query", json=SIM, headers=bearer(fake_cilogon.issue_token([USERS])))
+    assert r.status_code == 200, r.text
+    assert len(similarity_stub.calls) == 1
+    assert not any("#" in key for key in runtime.rate._buckets)
+
+
+async def test_option_has_its_own_tiers(client, install_auth, fake_cilogon, similarity_stub):
+    install_auth(_with_option([{"who": ["admins"]}], on_forbidden="admin"))
+    member = bearer(fake_cilogon.issue_token([USERS]))
+    both = bearer(fake_cilogon.issue_token([USERS, ADMINS]))
+
+    # the route still admits a member; only the flag is refused
+    assert (await client.post("/v2/query", json=Q, headers=member)).status_code == 200
+    r = await client.post("/v2/query", json=SIM, headers=member)
+    assert r.status_code == 403
+    err = _err(r)
+    assert err["code"] == "forbidden" and err["option"] == "similarity_search"
+    assert err["enrollment"] == {"url": ENROLL_URL, "message": "Admin access is granted by staff."}
+    assert similarity_stub.calls == []
+
+    r = await client.post("/v2/query", json=SIM, headers=both)
+    assert r.status_code == 200, r.text
+    assert len(similarity_stub.calls) == 1
+
+    # the route's own policy comes first: an admin who is not a member never
+    # reaches the option
+    r = await client.post(
+        "/v2/query", json=SIM, headers=bearer(fake_cilogon.issue_token([ADMINS])))
+    assert r.status_code == 403 and "option" not in _err(r)
+
+
+async def test_option_403_does_not_depend_on_the_data(
+    client, install_auth, fake_cilogon, db_session, similarity_stub
+):
+    from tests.test_query import _seed_entry, _seed_sequence
+
+    _, sid = await _seed_sequence(db_session, Q["sequence"])
+    await _seed_entry(db_session, sid, "OSG-Generated", "osdf:///x.a3m", size=5, sha=SHA, n=1)
+    install_auth(_with_option([{"who": ["admins"]}]))
+    member = bearer(fake_cilogon.issue_token([USERS]))
+    # an exact hit would never run a search, and is refused all the same
+    assert (await client.post("/v2/query", json=SIM, headers=member)).status_code == 403
+    # a lax-but-valid spelling of the flag cannot slip past the gate
+    r = await client.post(
+        "/v2/query", json={**Q, "similarity_search": "yes"}, headers=member)
+    assert r.status_code == 403
+
+
+async def test_option_limits_are_separate_and_charged_only_when_a_search_runs(
+    client, install_auth, fake_cilogon, db_session, similarity_stub, clock
+):
+    from tests.test_query import _seed_entry, _seed_sequence
+
+    hit_seq = "MKTAYIAKQRQISFVKSHFSRQ"
+    _, sid = await _seed_sequence(db_session, hit_seq)
+    await _seed_entry(db_session, sid, "OSG-Generated", "osdf:///x.a3m", size=5, sha=SHA, n=1)
+    runtime = install_auth(_with_option([
+        {"who": ["users"], "rate_limit": {"per_minute": 60, "burst": 1, "key": "identity"}},
+    ]))
+    tok = fake_cilogon.issue_token([USERS])
+    h = bearer(tok)
+
+    # exact hits with the flag set never touch the option's bucket
+    for _ in range(3):
+        r = await client.post(
+            "/v2/query", json={"sequence": hit_seq, "similarity_search": True}, headers=h)
+        assert r.status_code == 200, r.text
+    assert similarity_stub.calls == []
+
+    assert (await client.post("/v2/query", json=SIM, headers=h)).status_code == 200
+    r = await client.post("/v2/query", json=SIM, headers=h)
+    assert r.status_code == 429
+    err = _err(r)
+    assert err["code"] == "rate_limited" and err["option"] == "similarity_search"
+    assert int(r.headers["retry-after"]) == err["retry_after"] >= 1
+    assert len(similarity_stub.calls) == 1
+
+    # the route's own bucket is a different one: plain queries carry on
+    for _ in range(3):
+        assert (await client.post("/v2/query", json=Q, headers=h)).status_code == 200
+    sub = fake_cilogon.tokens[tok]["sub"]
+    assert f"/v2/query#similarity_search|0|https://cilogon.test|{sub}" in runtime.rate._buckets
+    assert f"/v2/query|0|https://cilogon.test|{sub}" in runtime.rate._buckets
+
+    clock.advance(1.01)
+    assert (await client.post("/v2/query", json=SIM, headers=h)).status_code == 200
+
+
+async def test_option_tier_order_and_concurrency(
+    client, install_auth, fake_cilogon, similarity_stub
+):
+    runtime = install_auth(_with_option([
+        {"who": ["admins"], "rate_limit": "none"},
+        {"who": ["users"], "concurrency": {"max_in_flight": 1, "key": "identity"}},
+    ]))
+    tok = fake_cilogon.issue_token([USERS])
+    admin_tok = fake_cilogon.issue_token([USERS, ADMINS])
+    for _ in range(3):  # the slot is released after every search
+        assert (await client.post("/v2/query", json=SIM, headers=bearer(tok))).status_code == 200
+    assert len(runtime.concurrency) == 0
+
+    def slot(token: str, tier: int) -> str:
+        sub = fake_cilogon.tokens[token]["sub"]
+        return f"/v2/query#similarity_search|{tier}|https://cilogon.test|{sub}"
+
+    assert runtime.concurrency.acquire(slot(tok, 1), 1)
+    r = await client.post("/v2/query", json=SIM, headers=bearer(tok))
+    assert r.status_code == 429
+    assert r.headers["retry-after"] == "1"
+    assert _err(r)["option"] == "similarity_search"
+    # ... while the same caller's plain queries are not capped by it
+    assert (await client.post("/v2/query", json=Q, headers=bearer(tok))).status_code == 200
+    runtime.concurrency.release(slot(tok, 1))
+
+    # first matching option tier wins: admins are uncapped
+    assert runtime.concurrency.acquire(slot(admin_tok, 1), 1)
+    r = await client.post("/v2/query", json=SIM, headers=bearer(admin_tok))
+    assert r.status_code == 200, r.text
+
+
+async def test_option_in_monitor_and_disabled_applies_nothing(
+    client, install_auth, fake_cilogon, similarity_stub
+):
+    from prometheus_client import REGISTRY
+
+    def val(name, **labels):
+        return REGISTRY.get_sample_value(name, labels) or 0.0
+
+    tiers = [{"who": ["admins"], "rate_limit": {"per_minute": 1, "burst": 1, "key": "ip"}}]
+    install_auth(_with_option(tiers, doc=base_auth_doc(enforcement="monitor")))
+    refused = dict(route=SIM_ROUTE, tier="none")
+    limited = dict(route=SIM_ROUTE, tier="0", result="would_limit")
+    before = (
+        val("af3cache_access_tier_total", **refused),
+        val("af3cache_rate_limit_total", **limited),
+    )
+    member = bearer(fake_cilogon.issue_token([USERS]))
+    admin = bearer(fake_cilogon.issue_token([USERS, ADMINS]))
+    assert (await client.post("/v2/query", json=SIM)).status_code == 200
+    assert (await client.post("/v2/query", json=SIM, headers=member)).status_code == 200
+    for _ in range(3):
+        assert (await client.post("/v2/query", json=SIM, headers=admin)).status_code == 200
+    assert len(similarity_stub.calls) == 5
+    assert val("af3cache_access_tier_total", **refused) == before[0] + 2
+    assert val("af3cache_rate_limit_total", **limited) == before[1] + 2
+
+    install_auth(_with_option(tiers, doc=base_auth_doc(enabled=False)))
+    for _ in range(3):
+        assert (await client.post("/v2/query", json=SIM)).status_code == 200
+    assert val("af3cache_access_tier_total", **refused) == before[0] + 2
+
+
+def test_app_refuses_an_option_no_route_supports(install_auth):
+    doc = base_auth_doc()
+    _route(doc, "/v2/query")["options"] = {"similarty_search": {"tiers": [{"who": ["users"]}]}}
+    with pytest.raises(
+        AuthConfigError, match=r"similarty_search.*supported here: similarity_search"
+    ):
+        install_auth(doc)
+    doc = base_auth_doc()
+    _route(doc, "/v1/query")["options"] = {"similarity_search": {"tiers": [{"who": ["users"]}]}}
+    with pytest.raises(AuthConfigError, match=r"'/v1/query'.*supported here: none"):
+        install_auth(doc)

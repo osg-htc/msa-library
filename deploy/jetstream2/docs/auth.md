@@ -565,6 +565,22 @@ that matches a route whose handler supports it; anything else stops the api
 (see "Startup validation"). In the code, a handler supports an option by
 declaring `Depends(option_gate("<name>"))` (`app/auth/access.py`).
 
+**Checking a running api.** After changing the `similarity_search` block and
+recreating the api, the probe can confirm the api enforces it. It runs one
+device login, then sends flagged `/v2/query` requests for random sequences and
+compares the answers with what the file says the signed-in caller should get
+(403, or as many 200s as the tier's burst and then 429 from the option):
+
+```bash
+cd /opt/af3-cache && uv run python scripts/auth_probe.py deploy/jetstream2/auth.yaml \
+    --similarity-search https://<api host>
+```
+
+It spends that caller's real allowance, the route's as well as the option's,
+and runs real searches, so wait a minute before rerunning. A 429 that comes
+from the route's own limit is reported as such and is not a pass. Exit status
+is 0 only when every answer was the expected one.
+
 ### Startup validation
 
 The api refuses to start, with an error that names the problem, when any of

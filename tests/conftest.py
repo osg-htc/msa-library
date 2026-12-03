@@ -51,6 +51,10 @@ os.environ.setdefault("API_KEYS", "test-key")
 os.environ.setdefault("ADMIN_API_KEY", "admin-test-key")
 os.environ.setdefault("TOKEN_ISSUER_IMPL", "stub")
 os.environ.setdefault("OSDF_CLIENT_IMPL", "stub")
+# /v1/stats caches its library counts in-process; every test has its own
+# rolled-back data, so the suite runs with the cache off (tests/test_stats.py
+# turns it on where the cache itself is under test).
+os.environ.setdefault("STATS_CACHE_SECONDS", "0")
 os.environ["AUTH_CONFIG_FILE"] = str(_AUTH_FILE)
 
 

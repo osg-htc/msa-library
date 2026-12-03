@@ -178,6 +178,13 @@ class ReadTokenUnsupported(AppError):
     code = "read_token_unsupported"
 
 
+class InvalidCursor(AppError):
+    """A pagination cursor this API did not issue."""
+
+    status_code = 400
+    code = "invalid_cursor"
+
+
 class SequenceNotFound(AppError):
     status_code = 404
     code = "sequence_not_found"

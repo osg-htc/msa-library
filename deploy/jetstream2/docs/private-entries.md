@@ -106,6 +106,70 @@ sequence becomes a similarity target at the next delta or nightly build (in
 The `/v1/entries/**` routes admit CILogon tokens only (see
 `auth.yaml.example`): an API key has no identity and could never own an entry.
 
+## A user's own uploads
+
+`GET /v1/user/contributions?limit=&cursor=` lists the uploads the caller
+requested with their CILogon identity, newest first:
+`{"items": [...], "next_cursor": "..." | null}`. `limit` is 1 to 200
+(default 50); `cursor` is the previous page's `next_cursor`.
+
+Each item has `ingestion_id`, `status` (`pending`, `uploaded`, `available`,
+`rejected`), `reject_reason`, `visibility`, `created_at`, `seq_hash`,
+`source`, `db_version` and `seq_length` from the moment the upload is
+requested, and `entry_id`, `osdf_uri`, `species`, `query_name`,
+`a3m_size_bytes` and `n_sequences` once it is `available`.
+
+- It lists by the owner recorded on the upload, so it includes uploads still
+  being verified and rejected ones, public and private.
+- Nobody sees another user's uploads here, admins included.
+- The entry fields are null again if the entry no longer holds this upload's
+  file: it was evicted, or a later upload of the same public sequence
+  replaced it.
+- Uploads with no recorded owner are in nobody's list: API-key uploads, admin
+  and bulk ingests, and everything requested before migration 0019.
+- When several callers request the same public sequence while it is in
+  flight they share one upload row; it is listed for the first requester
+  only.
+
+The `/v1/user/**` routes admit any valid CILogon token (`who: authenticated`
+in `auth.yaml.example`), so a member who has gone inactive can still see
+what they contributed. Add that block to the deployed `auth.yaml` before
+recreating the api, like the `/v1/entries/**` one.
+
+### Backfilling owners for older uploads
+
+Not done, and only partly possible. `msa_ingestions.requester` is the only
+identity older rows carry, and it is the first present of `eppn`, `email`,
+`sub` for token uploads, or free text for API-key uploads.
+
+- **Reliable:** rows whose `requester` is itself a CILogon `sub` (it looks
+  like `http://cilogon.org/server…/users/…`). That happens only when the
+  token had neither `eppn` nor `email`. The issuer is the single configured
+  one.
+- **Not reliable from the database alone:** rows whose `requester` is an
+  `eppn` or an email. The matching `sub` was never stored. The access log
+  has carried both `who=` and `sub=` on each request line since commit
+  `281a711`, so a mapping could be rebuilt from retained logs for uploads
+  made after that deploy, but an email is not guaranteed to identify one
+  person, and logs before that commit have no `sub`.
+- **Impossible:** API-key uploads (free-text `requester`, no verified
+  identity) and admin or bulk ingests.
+
+To see how many rows fall in each group:
+
+```sql
+select case
+         when requester ~ '^https?://cilogon\.org/server[^/]*/users/[0-9]+$' then 'sub (backfillable)'
+         when requester like '%@%' then 'eppn or email (needs a log mapping)'
+         when requester is null then 'none'
+         else 'free text'
+       end as requester_kind,
+       count(*)
+  from public.msa_ingestions
+ where owner_sub is null
+ group by 1 order by 2 desc;
+```
+
 ## Where the file is, and what "private" means today
 
 A private upload is written to the same OSDF namespace, under the same

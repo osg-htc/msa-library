@@ -141,6 +141,19 @@ routes:
         credentials: [bearer, device]
         stale_claims: deny
 
+  # The caller's own view (their uploads). Any valid CILogon token: these
+  # routes only ever return the caller's own data, and a member who has gone
+  # inactive should still be able to see what they contributed.
+  - match: {path: "/v1/user/**"}
+    optional: true
+    on_no_credential: reject
+    on_idp_unavailable: 503
+    tiers:
+      - who: authenticated
+        credentials: [bearer, device]
+        rate_limit: {per_minute: 120, key: identity}
+        stale_claims: allow
+
   - match: {path: "/v1/admin/**"}
     on_no_credential: device_flow
     on_idp_unavailable: 503

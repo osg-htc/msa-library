@@ -108,6 +108,8 @@ answer they would get if it did not exist, on exact queries, similarity
 search and `/v1/stats`. Query hits carry `visibility` and an opaque
 `entry_id`. The owner can make a private entry public with
 `PATCH /v1/entries/{entry_id}` (`{"visibility": "public"}`, one-way).
+`GET /v1/user/contributions` lists the caller's own uploads (pending,
+rejected and published), cursor-paginated.
 `POST /v1/entries/{entry_id}/read-token` (a read-only token for one object) is
 built but disabled (`409 read_tokens_disabled`) until private objects have a
 protected OSDF namespace; today the file itself is publicly readable. Details, decisions and the 0019 deploy/rollback steps:

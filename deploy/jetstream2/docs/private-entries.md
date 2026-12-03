@@ -86,6 +86,26 @@ Two things an operator should know about private entries:
   (`GET /v1/admin/classification/pending.fa`) and so reaches the BLAST box,
   like every other pending sequence.
 
+## Making an entry public
+
+`PATCH /v1/entries/{entry_id}` with `{"visibility": "public"}`, by the owner.
+The change is one-way. The response is the entry in the shape of a query hit.
+
+| Case | Answer |
+|---|---|
+| Unknown id, or an entry the caller may not read | `404 entry_not_found` (identical in both cases) |
+| Caller can read the entry but does not own it | `403 not_entry_owner` |
+| `private` requested on a public entry | `409 visibility_change_not_allowed` |
+| A public entry for the same sequence, source and db_version exists | `409 already_cached` with that entry's `osdf_uri` and `entry_id`; this entry stays private |
+| Visibility already as requested | `200`, nothing changes |
+
+The upload record (`msa_ingestions.visibility`) follows the entry. The
+sequence becomes a similarity target at the next delta or nightly build (in
+`ephemeral` mode, on the next search).
+
+The `/v1/entries/**` routes admit CILogon tokens only (see
+`auth.yaml.example`): an API key has no identity and could never own an entry.
+
 ## Where the file is
 
 A private upload is written to the same OSDF namespace, under the same
@@ -111,6 +131,12 @@ docker compose -f docker-compose.prod.yml --profile tools run --rm \
 docker compose -f docker-compose.prod.yml -f docker-compose.api.yml -f docker-compose.monitoring.yml \
                up -d --no-build --force-recreate api
 ```
+
+`auth.yaml` must cover the new `/v1/entries/**` routes or the api refuses to
+start (`route(s) not covered by any routes: entry`). Copy the block from
+`auth.yaml.example` into the deployed `auth.yaml` **before** recreating the
+api. It is marked `optional: true`, so the same file still starts the
+previous image if you roll back.
 
 Hand-written SQL that says `on conflict (sequence_id, source, db_version)`
 on `msa_cache_entries` fails after 0019 with "no unique or exclusion

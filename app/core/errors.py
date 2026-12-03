@@ -138,6 +138,28 @@ class PrivateUploadsUnavailable(AppError):
     code = "private_uploads_unavailable"
 
 
+class EntryNotFound(AppError):
+    """No entry with this id, OR one the caller may not read. Deliberately
+    one response for both, so it never confirms a private entry exists."""
+
+    status_code = 404
+    code = "entry_not_found"
+
+
+class NotEntryOwner(AppError):
+    """The caller can read the entry but does not own it."""
+
+    status_code = 403
+    code = "not_entry_owner"
+
+
+class VisibilityChangeNotAllowed(AppError):
+    """Public -> private was requested; visibility only moves to public."""
+
+    status_code = 409
+    code = "visibility_change_not_allowed"
+
+
 class SequenceNotFound(AppError):
     status_code = 404
     code = "sequence_not_found"

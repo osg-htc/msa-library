@@ -124,6 +124,23 @@ routes:
         credentials: [bearer, device, api_key]   # drop api_key to end the migration window
         stale_claims: allow
 
+  # Per-entry actions (make a private entry public). Token callers only: the
+  # owner is a CILogon identity, so a key could never act on an entry.
+  # `optional: true` lets this file also start an api image that predates
+  # these routes (rollback).
+  - match: {path: "/v1/entries/**"}
+    optional: true
+    on_no_credential: reject
+    on_idp_unavailable: 503
+    on_forbidden:
+      - who: [enrolled_inactive]
+        enrollment: inactive
+      - enrollment: member
+    tiers:
+      - who: [users]
+        credentials: [bearer, device]
+        stale_claims: deny
+
   - match: {path: "/v1/admin/**"}
     on_no_credential: device_flow
     on_idp_unavailable: 503

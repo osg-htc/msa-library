@@ -8,6 +8,40 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 
+class UserResponse(BaseModel):
+    """Who the Library takes the caller to be, from the CILogon token on the
+    request and the access policy (auth.yaml)."""
+
+    sub: str = Field(description="The token's subject: the caller's stable id.")
+    issuer: str = Field(description="The identity provider that issued it.")
+    requester: str | None = Field(
+        description=(
+            "The name uploads by this caller are recorded under (eppn, else "
+            "email, else sub)."
+        )
+    )
+    credential: Literal["bearer", "device"] = Field(
+        description="How the token arrived: sent by the client, or a device login."
+    )
+    groups: list[str] = Field(
+        description=(
+            "The policy groups the caller's claims place them in, sorted. "
+            "These are the Library's own group names (auth.yaml `groups:`), "
+            "not raw COmanage group names. Access tiers are defined in terms "
+            "of them."
+        )
+    )
+    can_upload: bool = Field(
+        description=(
+            "Whether POST /v1/uploads/request would admit this caller right "
+            "now: the Library's answer to 'is this an active member'."
+        )
+    )
+    is_admin: bool = Field(
+        description="Whether the admin routes would admit this caller."
+    )
+
+
 class Contribution(BaseModel):
     """One upload the caller requested. The first block is known from the
     moment the upload is requested; the second is filled in once it has been

@@ -3,6 +3,7 @@
 Everything here is about the signed-in caller and nobody else, keyed by the
 CILogon identity (issuer + sub) of the token on the request.
 
+GET /v1/user               -> who the Library takes the caller to be
 GET /v1/user/contributions -> the caller's uploads, newest first
 """
 
@@ -11,11 +12,17 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.auth.access import CurrentPrincipal
+from app.auth.access import (
+    AuthRuntime,
+    CurrentPrincipal,
+    get_auth_runtime,
+    is_admin_caller,
+    may_upload,
+)
 from app.auth.device_route import PolicyRoute
 from app.core.errors import Unauthenticated
 from app.db.session import get_session
-from app.schemas.user import ContributionsResponse
+from app.schemas.user import ContributionsResponse, UserResponse
 from app.services.contributions_service import (
     DEFAULT_LIMIT,
     MAX_LIMIT,
@@ -39,6 +46,37 @@ def require_viewer(principal: CurrentPrincipal) -> Viewer:
             headers={"WWW-Authenticate": "Bearer"},
         )
     return viewer
+
+
+@router.get(
+    "",
+    response_model=UserResponse,
+    summary="Who the Library takes the caller to be",
+    responses={401: {"description": "`unauthenticated`: no signed-in user."}},
+)
+async def whoami(
+    principal: CurrentPrincipal,
+    viewer: Viewer = Depends(require_viewer),
+    auth: AuthRuntime = Depends(get_auth_runtime),
+) -> UserResponse:
+    """The caller's identity and what the access policy grants them.
+
+    `can_upload` and `is_admin` are computed by running the policy of the
+    upload and admin routes for this caller, so they are what those routes
+    would decide, not a separate reading of group membership. A client
+    should use them instead of interpreting COmanage groups itself.
+
+    Any valid CILogon token is answered, including one whose holder is not
+    (or no longer) an active member: that caller gets `can_upload: false`."""
+    return UserResponse(
+        sub=viewer.sub or "",
+        issuer=viewer.issuer or "",
+        requester=principal.requester,
+        credential=principal.method,
+        groups=sorted(principal.groups),
+        can_upload=may_upload(principal, auth.config),
+        is_admin=is_admin_caller(principal, auth.config),
+    )
 
 
 @router.get(

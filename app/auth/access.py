@@ -982,20 +982,37 @@ class OptionGrant:
 _ADMIN_PROBE = ("/v1/admin/config", "GET")
 
 
-def is_admin_caller(principal: Principal, config: AuthConfig) -> bool:
-    """Would this caller be admitted to the admin routes? True for the admin
-    key, and for a token whose groups satisfy a non-anonymous tier of the
-    /v1/admin/** entry. There is no separate admin flag: the policy file is
-    the single definition."""
-    if principal.method == ADMIN_KEY:
-        return True
+# The route whose policy decides "may upload".
+_UPLOAD_PROBE = ("/v1/uploads/request", "POST")
+
+
+def would_admit(principal: Principal, config: AuthConfig, path: str, method: str) -> bool:
+    """Would the policy admit this token caller to the route at `path`
+    through a membership tier (not an anonymous one)? The same tier selection
+    `enforce_access` runs for a real request to that route, stale-claims rule
+    included, so the answer cannot drift from what the route would do."""
     if not principal.is_oidc:
         return False
-    entry = config.entry_for(*_ADMIN_PROBE)
+    entry = config.entry_for(path, method)
     if entry is None or entry.public:
         return False
     selected = select_tier(entry, principal, frozenset())
     return selected.tier is not None and not entry.tiers[selected.tier].is_anonymous
+
+
+def is_admin_caller(principal: Principal, config: AuthConfig) -> bool:
+    """Would this caller be admitted to the admin routes? True for the admin
+    key, and for a token whose groups satisfy a tier of the /v1/admin/**
+    entry. There is no separate admin flag: the policy file is the single
+    definition."""
+    if principal.method == ADMIN_KEY:
+        return True
+    return would_admit(principal, config, *_ADMIN_PROBE)
+
+
+def may_upload(principal: Principal, config: AuthConfig) -> bool:
+    """Would a POST /v1/uploads/request from this token caller be admitted?"""
+    return would_admit(principal, config, *_UPLOAD_PROBE)
 
 
 def verified_upload_identity(

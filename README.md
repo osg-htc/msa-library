@@ -110,6 +110,8 @@ search and `/v1/stats`. Query hits carry `visibility` and an opaque
 `PATCH /v1/entries/{entry_id}` (`{"visibility": "public"}`, one-way).
 `GET /v1/uploads/{ingestion_id}` reads an upload's status without changing
 it (uploader and admins only).
+`GET /v1/user` tells a signed-in caller who the Library takes them to be
+(`sub`, policy `groups`, `can_upload`, `is_admin`).
 `GET /v1/user/contributions` lists the caller's own uploads (pending,
 rejected and published), cursor-paginated.
 `POST /v1/entries/{entry_id}/read-token` (a read-only token for one object) is

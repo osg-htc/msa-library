@@ -106,6 +106,42 @@ sequence becomes a similarity target at the next delta or nightly build (in
 The `/v1/entries/**` routes admit CILogon tokens only (see
 `auth.yaml.example`): an API key has no identity and could never own an entry.
 
+## Who the caller is
+
+`GET /v1/user` answers any valid CILogon token with what the Library knows
+about its holder:
+
+```json
+{
+  "sub": "http://cilogon.org/serverE/users/12345",
+  "issuer": "https://cilogon.org",
+  "requester": "someone@example.edu",
+  "credential": "bearer",
+  "groups": ["users"],
+  "can_upload": true,
+  "is_admin": false
+}
+```
+
+- `sub` and `issuer` are the identity ownership is recorded under.
+- `requester` is the name uploads are recorded with (eppn, else email, else
+  sub).
+- `groups` are the Library's own policy groups from `auth.yaml` (`users`,
+  `admins`, `enrolled_inactive` in the shipped file), not raw COmanage group
+  names.
+- `can_upload` and `is_admin` are computed by running the policy of
+  `POST /v1/uploads/request` and of the admin routes for this caller. They
+  are what those routes would decide, so a client that reads them cannot
+  disagree with the Library about who is an active member.
+
+The policy has no named tiers: a tier is a list of groups on one route. So
+"the caller's tier" is reported as `groups` plus the two decisions above
+rather than as a single label.
+
+`can_upload` is about the caller only. An upload can still be refused for
+reasons that apply to everyone (the community source is paused, every
+namespace is full).
+
 ## A user's own uploads
 
 `GET /v1/user/contributions?limit=&cursor=` lists the uploads the caller

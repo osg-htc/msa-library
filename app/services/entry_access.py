@@ -21,6 +21,7 @@ caller that `enforcement: monitor` let through as anonymous.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Literal
 
 from sqlalchemy import text
@@ -123,6 +124,7 @@ class EntryRecord:
     n_sequences: int | None
     visibility: Visibility
     status: str
+    created_at: datetime
     owned: bool
 
 
@@ -130,7 +132,7 @@ _ENTRY_SQL = """
     select e.id, e.entry_id::text as entry_id, sq.seq_hash, sq.seq_length,
            e.source, e.osdf_uri, e.db_version, e.species, e.query_name,
            e.a3m_size_bytes, e.a3m_sha256, e.n_sequences, e.visibility,
-           e.status, {owned} as owned
+           e.status, e.created_at, {owned} as owned
       from public.msa_cache_entries e
       join public.msa_sequences sq on sq.id = e.sequence_id
      where e.entry_id = :entry_id

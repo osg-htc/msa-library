@@ -1,4 +1,4 @@
-"""Schemas for the /v1/entries/{entry_id} endpoints."""
+"""Schemas for the /v1/entries endpoints."""
 
 from __future__ import annotations
 
@@ -32,4 +32,18 @@ class ReadTokenResponse(BaseModel):
 
 
 class EntryResponse(QueryHit):
-    """The entry in the shape of a query hit (same fields, same meaning)."""
+    """The entry in the shape of a query hit (same fields, same meaning),
+    plus when it was first published."""
+
+    created_at: datetime | None = Field(
+        default=None,
+        description="When the entry was first published (UTC). Listings are "
+        "ordered by it, newest first.",
+    )
+
+
+class EntryListResponse(BaseModel):
+    items: list[EntryResponse]
+    next_cursor: str | None = Field(
+        description="Pass as `cursor` for the next page; null on the last page."
+    )

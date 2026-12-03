@@ -124,6 +124,24 @@ routes:
         credentials: [bearer, device, api_key]   # drop api_key to end the migration window
         stale_claims: allow
 
+  # Browse / text-search entries. Same standing as /v1/query: members
+  # unlimited, anonymous callers allowed but rate-limited by IP. A signed-in
+  # caller additionally gets their own private entries. MUST stay above the
+  # "/v1/entries/**" entry below, which would otherwise match it (first match
+  # wins) and make browsing tokens-only.
+  - match: {path: /v1/entries, methods: [GET]}
+    optional: true
+    on_no_credential: anonymous
+    on_idp_unavailable: anonymous
+    anonymous_hint: signin
+    tiers:
+      - who: [users, admins]
+        credentials: [bearer, device, api_key]
+        rate_limit: none
+        stale_claims: allow
+      - who: anonymous
+        rate_limit: {per_minute: 60, burst: 20, key: ip}
+
   # Per-entry actions (make a private entry public). Token callers only: the
   # owner is a CILogon identity, so a key could never act on an entry.
   # `optional: true` lets this file also start an api image that predates

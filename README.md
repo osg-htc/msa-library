@@ -96,6 +96,11 @@ OSPool job ──HTTP──> FastAPI (this repo) ──> PostgreSQL
 - `GET /v1/admin/auth/cache`, `POST /v1/admin/auth/cache/flush`,
   `POST /v1/admin/auth/cache/evict` — inspect, clear, or evict one identity
   from the in-memory inbound token cache (see "Access control").
+- `GET /v1/entries` — browse and text-search entries, newest first,
+  cursor-paginated: `q` (substring of name or species, or a hash prefix),
+  `species`, `source`, `visibility`, `classified`. Same access as
+  `/v1/query`; a signed-in caller also sees their own private entries.
+  See `deploy/jetstream2/docs/private-entries.md`, "Browsing".
 - `GET /healthz` — DB ping, no auth. `GET /v1/stats` is public too.
 
 ### Visibility

@@ -153,6 +153,79 @@ Things to know:
 The `/v1/entries/**` routes admit CILogon tokens only (see
 `auth.yaml.example`): an API key has no identity and could never own an entry.
 
+## Browsing
+
+`GET /v1/entries?q=&species=&source=&visibility=&classified=&limit=&cursor=`
+lists entries without a sequence in hand:
+`{"items": [...], "next_cursor": "..." | null}`. Items have the fields of a
+query hit plus `created_at`.
+
+- **What is listed**: what a query could return (active entries of enabled
+  sources that have not gone idle), restricted to what the caller may read.
+  Held and stale entries are not listed.
+- **Order and paging**: newest first, by `created_at` then `entry_id`. The
+  cursor is the last item's pair, both immutable, so a walk never skips or
+  repeats an entry while new ones arrive. `limit` is 1 to 200, default 50.
+  There is no total count: counting a filtered listing costs far more than
+  the page.
+- **`q`**: case-insensitive substring of `query_name` or `species`, or a
+  prefix of `seq_hash` when it is hexadecimal. At least 3 characters
+  (`400 query_too_short` otherwise); `%` and `_` are literal.
+- **`species`, `source`**: exact matches. **`visibility`**: `public`, or
+  `private` for the caller's own private entries (empty for a caller without
+  a user identity).
+- **Unclassified entries** (species and name are `Pending Classification` or
+  `Unclassified`; 40,580 of 1.62M active entries on 2026-12-03, and every new
+  upload until it is classified): listed like any other, so the newest
+  uploads appear first; never matched by the text in `q`; `classified=false`
+  shows only them, `classified=true` hides them.
+- **Visibility**: the read decision is part of the query's `WHERE`, so an
+  entry the caller may not read never occupies a page slot or a cursor. For
+  that caller every page is what it would be if the entry did not exist.
+- **Access**: the policy of `POST /v1/query` (members and API keys
+  unlimited, anonymous callers allowed and rate-limited by IP). In
+  `auth.yaml` its block must sit **above** the `/v1/entries/**` block, which
+  would otherwise match it and make browsing tokens-only.
+
+### Indexes and timings (migration 0020)
+
+Measured on a copy of production (1,658,907 entries) restored into a scratch
+Postgres on the same host, warm cache, through the service function:
+
+| Request | Before 0020 | After |
+|---|---|---|
+| First page, no filters | 887 ms | 2 ms |
+| Next pages (following cursors) | 335 ms | 2 ms |
+| `q=nitrogenase` (189 matches) | 890 ms | 9 ms |
+| `q=coli` (12,582) | 833 ms | 54 ms |
+| `q=kinase` (32,813) | 839 ms | 171 ms |
+| `q=sapiens` (102,932, a species term) | not measured | 181 ms |
+| `q=protein` (994,226) | not measured | 5 ms |
+| Hash prefix, 7 characters | 896 ms | 3 ms |
+| `species=Homo sapiens` | 221 ms | 2 ms |
+| `source=` (5 % of entries / none) | 191 / 76 ms | 2 / 1 ms |
+| `classified=false` | 255 ms | 2 ms |
+
+| Index | Size | Build time |
+|---|---|---|
+| `msa_cache_entries_browse_idx (created_at desc, entry_id desc)` | 64 MB | 1 s |
+| `msa_cache_entries_species_browse_idx (species, ...)` | 118 MB | 2.5 s |
+| `msa_cache_entries_source_browse_idx (source, ...)` | 92 MB | 1.8 s |
+| `msa_cache_entries_unclassified_browse_idx` (partial) | small | under 1 s |
+| `msa_cache_entries_query_name_trgm` (GIN, `pg_trgm`) | 144 MB | 20 s |
+| `msa_cache_entries_species_trgm` (GIN, `pg_trgm`) | 70 MB | 9 s |
+
+The whole migration took about 35 seconds on the copy. It blocks writes to
+`msa_cache_entries` while it runs (query hits write the access bump), so run
+it with the api stopped, as for 0019.
+
+Text search picks one of two plans from the planner's estimate of how many
+rows match (`_FILTER_FIRST_MAX_ROWS` in `app/services/entry_browse.py`): up
+to 150,000 estimated matches it finds them through the trigram indexes and
+sorts; above that it walks the date index and tests each row. Either plan
+alone has a bad case (walking for `sapiens` took 2.4 s; filtering for
+`protein` took 0.8 s). Both return the same page.
+
 ## Who the caller is
 
 `GET /v1/user` answers any valid CILogon token with what the Library knows

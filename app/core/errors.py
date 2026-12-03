@@ -178,6 +178,14 @@ class ReadTokenUnsupported(AppError):
     code = "read_token_unsupported"
 
 
+class QueryTooShort(AppError):
+    """A text search term too short to be served from the trigram indexes.
+    `extra.min_length` says how long it must be."""
+
+    status_code = 400
+    code = "query_too_short"
+
+
 class InvalidCursor(AppError):
     """A pagination cursor this API did not issue."""
 

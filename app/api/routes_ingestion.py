@@ -2,12 +2,15 @@
 is set per route in auth.yaml and enforced app-wide (app/auth/access.py).
 
 POST /v1/uploads/request  -> scoped write token + target (413 if oversize)
+GET  /v1/uploads/{id}          -> where the upload stands; changes nothing
 POST /v1/uploads/{id}/complete -> callback: row parked 'uploaded', answered at
                                   once; verify+publish runs in the background
                                   (BackgroundVerifier), the sweeper retries
 """
 
 from __future__ import annotations
+
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Response
 
@@ -19,6 +22,7 @@ from app.auth.access import (
     verified_upload_identity,
 )
 from app.auth.device_route import PolicyRoute
+from app.auth.principal import API_KEY
 from app.core.config import Settings, get_settings
 from app.schemas.ingestion import (
     PENDING_VERIFICATION_STATUS,
@@ -101,3 +105,42 @@ async def complete_upload(
         response.status_code = settings.upload_complete_async_status_code
         await verifier.submit(ingestion_id, svc)
     return out
+
+
+@router.get(
+    "/{ingestion_id}",
+    response_model=UploadCompleteResponse,
+    summary="Status of an upload (read-only)",
+    responses={
+        404: {
+            "description": (
+                "`ingestion_not_found`: no upload has this id, or the caller "
+                "is neither its uploader nor an admin. The two cases are "
+                "deliberately indistinguishable."
+            )
+        }
+    },
+)
+async def upload_status(
+    ingestion_id: UUID,
+    principal: CurrentPrincipal,
+    svc: IngestionService = Depends(get_ingestion_service),
+    auth: AuthRuntime = Depends(get_auth_runtime),
+) -> UploadCompleteResponse:
+    """Where an upload stands, without changing anything. The body is the
+    one `POST /v1/uploads/{id}/complete` answers with, so this replaces
+    re-POSTing to that route as the way to poll.
+
+    `status` is `pending` (token issued, completion not yet reported),
+    `uploaded - pending verification`, `available` or `rejected` (with
+    `reject_reason`). `osdf_uri` is the upload's object, null once rejected.
+
+    Readable by the uploader and by admins only. For an upload made with a
+    CILogon token the uploader is that identity; for one made with an API
+    key it is any API-key caller."""
+    return await svc.upload_status(
+        str(ingestion_id),
+        viewer=Viewer.from_principal(principal),
+        admin=is_admin_caller(principal, auth.config),
+        key_caller=principal.method == API_KEY,
+    )

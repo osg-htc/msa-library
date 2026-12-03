@@ -48,6 +48,7 @@ from app.services.entry_access import (
     PUBLIC,
     Viewer,
     may_act_on_ingestion,
+    may_read_ingestion,
     owner_sql,
     public_sql,
     readable_sql,
@@ -713,6 +714,37 @@ class IngestionService:
                 osdf_uri=row.osdf_uri if row.status == "available" else None,
             )
         return row, None
+
+    async def upload_status(
+        self, ingestion_id: str, *, viewer: Viewer, admin: bool = False,
+        key_caller: bool = False,
+    ) -> UploadCompleteResponse:
+        """Where an upload stands, in the shape of the completion verdict,
+        WITHOUT changing anything: no status flip, no verification started.
+
+        Only the uploader and admins (entry_access.may_read_ingestion);
+        anyone else gets the same 404 as for an id that does not exist."""
+        row = (
+            await self.session.execute(
+                text(
+                    f"select {_INGESTION_COLUMNS} "
+                    "from public.msa_ingestions where id = :id"
+                ),
+                {"id": ingestion_id},
+            )
+        ).one_or_none()
+        if row is None or not may_read_ingestion(
+            row, viewer, admin=admin, key_caller=key_caller
+        ):
+            raise IngestionNotFound(f"no ingestion {ingestion_id}")
+        status = row.status.value if hasattr(row.status, "value") else str(row.status)
+        return UploadCompleteResponse(
+            ingestion_id=ingestion_id,
+            # the wording the completion callback uses while verification runs
+            status=PENDING_VERIFICATION_STATUS if status == "uploaded" else status,
+            reject_reason=row.reject_reason,
+            osdf_uri=None if status == "rejected" else row.osdf_uri,
+        )
 
     async def _mark_uploaded(self, ingestion_id: str) -> None:
         await self.session.execute(

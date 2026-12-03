@@ -155,6 +155,29 @@ def may_act_on_ingestion(row, viewer: Viewer, *, admin: bool = False) -> bool:
     )
 
 
+def may_read_ingestion(
+    row, viewer: Viewer, *, admin: bool = False, key_caller: bool = False
+) -> bool:
+    """May this caller read the status of the upload `row` (GET
+    /v1/uploads/{id})? Stricter than may_act_on_ingestion: the uploader and
+    admins, nobody else.
+
+    * An upload with an owner: that owner.
+    * An upload without one was made with an API key (or by an admin
+      ingest). Key holders cannot be told apart, so "the uploader" is any
+      API-key caller; a signed-in user is not.
+    """
+    if admin:
+        return True
+    if row.owner_sub is None:
+        return key_caller
+    return (
+        viewer.identified
+        and row.owner_issuer == viewer.issuer
+        and row.owner_sub == viewer.sub
+    )
+
+
 def can_manage(entry: EntryRecord) -> bool:
     """May the viewer this record was loaded for change the entry (today:
     make it public)? Owner only; a future reader-by-grant is not a manager."""

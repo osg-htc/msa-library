@@ -136,6 +136,26 @@ in `auth.yaml.example`), so a member who has gone inactive can still see
 what they contributed. Add that block to the deployed `auth.yaml` before
 recreating the api, like the `/v1/entries/**` one.
 
+### Polling one upload
+
+`GET /v1/uploads/{ingestion_id}` returns the body the complete endpoint
+answers with (`ingestion_id`, `status`, `reject_reason`, `osdf_uri`) and
+changes nothing: no status flip, no verification started. `status` is
+`pending`, `uploaded - pending verification`, `available` or `rejected`.
+Re-POSTing to `/complete` still works for existing clients.
+
+Only the uploader and admins may read it; anyone else gets
+`404 ingestion_not_found`, as for an unknown id.
+
+| Upload made with | "The uploader" is |
+|---|---|
+| A CILogon token | that identity (the recorded owner) |
+| An API key, or an admin ingest | any API-key caller (key holders cannot be told apart); not a signed-in user |
+
+A user who joined someone else's in-flight public upload is not its
+uploader: they get 404 here, though they can still drive it through
+`/complete` as before.
+
 ### Backfilling owners for older uploads
 
 Not done, and only partly possible. `msa_ingestions.requester` is the only

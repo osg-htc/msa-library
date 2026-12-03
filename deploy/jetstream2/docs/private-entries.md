@@ -106,13 +106,104 @@ sequence becomes a similarity target at the next delta or nightly build (in
 The `/v1/entries/**` routes admit CILogon tokens only (see
 `auth.yaml.example`): an API key has no identity and could never own an entry.
 
-## Where the file is
+## Where the file is, and what "private" means today
 
 A private upload is written to the same OSDF namespace, under the same
-`{ingestion_id}.a3m` name, as a public one. The Library never returns its
-URI to anyone but the owner, and the name cannot be derived from the
-sequence. That is concealment, not access control: anyone who learns the URI
-can fetch the object for as long as the namespace allows public reads.
+`{ingestion_id}.a3m` name, as a public one.
+
+**Today that protects the entry inside the Library only, not the file.** The
+OSDF director advertises `/af3-msa-library` with `PublicRead: true` and
+`Listing: true` (checked 2026-12-03 at
+`https://osdf-director.osg-htc.org/api/v1.0/director_ui/namespaces`). So:
+
+- anyone can fetch any object in the namespace without a token, and
+- anyone can list `community-contributed/` and see every object name.
+
+A private alignment is therefore downloadable by anyone who lists the
+directory. Its name does not say it is private or whose it is, but its first
+record is the query sequence. What the Library does guarantee is that its own
+API never returns the entry, its URI or any count that includes it to anyone
+but the owner.
+
+Real confidentiality needs the storage change described under "Before read
+tokens can be enabled". Until then, do not describe private uploads to users
+as confidential.
+
+## Read tokens (built, switched off)
+
+`POST /v1/entries/{entry_id}/read-token` returns
+`{read_token, token_type, expires_at}`: a WLCG token whose only scope is
+`storage.read:<path of that entry's object>`, valid for
+`read_tokens.ttl_seconds` (default 300).
+
+It is signed by the same issuer and namespace key as upload tokens
+(`TokenIssuer.issue(..., access="read")`); there is no second signing
+mechanism.
+
+Checks, in this order:
+
+| # | Check | Failure |
+|---|---|---|
+| 1 | The caller may read the entry (`entry_access`, the same decision queries use) | `404 entry_not_found`, identical to an unknown id, **whether the feature is on or off** |
+| 2 | `read_tokens.enabled` | `409 read_tokens_disabled` |
+| 3 | The caller is a signed-in user | `401 unauthenticated` |
+| 4 | The object is in a namespace listed in `namespaces.yaml` | `409 read_token_unsupported` |
+
+Because check 1 comes first, "not enabled" is only ever said to someone who
+can already see the entry.
+
+The switch is the optional `read_tokens:` block in `namespaces.yaml`
+(`enabled: false` by default, and off when the block is absent). The flag is
+checked inside the minting service, so while it is off no read token is
+minted by any code path. Leave the block out entirely unless you are
+enabling the feature: an api image older than this option rejects an unknown
+key at startup.
+
+Any reader of an entry may ask for a token, including for a public entry.
+When entries can be shared with a group, token issuing needs no change: it
+relies on check 1.
+
+## Before read tokens can be enabled
+
+Yes, private objects need their own protected namespace. Switching the flag
+on while they sit in `/af3-msa-library` would add nothing, because that
+namespace serves every object to anyone without a token.
+
+What has to be true first:
+
+1. **A protected namespace exists.** A separate origin export (for example
+   `/af3-msa-library-private`, or a sub-prefix exported as its own namespace)
+   with public reads off and listings off, so the origin and the caches
+   demand a token for every read.
+2. **Its issuer trusts the Library's key.** The namespace's token issuer is
+   one the Library signs for, with the public key in that issuer's JWKS, and
+   the origin's authorization accepts `storage.read` scopes (not only
+   `storage.create`) from it for paths under that namespace.
+3. **It is in `namespaces.yaml`** with its issuer and key, like the existing
+   entry.
+4. **Private uploads are placed there and only there.** Not built: today
+   the namespace for a new upload is picked from all enabled entries and the
+   object name comes from one template. This needs a per-namespace marker
+   (public or protected) and placement by visibility.
+5. **Existing private objects are moved** to the protected namespace and
+   their `osdf_uri` rewritten (entry and ingestion rows), then deleted from
+   the public one. Until deleted they remain publicly readable and listed.
+6. **Making an entry public moves the object** back to a public namespace
+   (or copies it), since a public entry must be fetchable without a token.
+   `PATCH /v1/entries/{entry_id}` only flips the flag today.
+7. **The Library's own reads work there.** The upload verifier
+   (`pelican object get`) and the reaper need a credential the protected
+   namespace accepts; today they rely on public reads and the host's pelican
+   configuration.
+8. **Clients send the token.** The portal and job-side fetch code must
+   request a read token and present it; a bare `osdf_uri` will no longer be
+   enough for private entries.
+
+Verified for this work: the token's claims and signature (tests, with a real
+EC key), `pelican token create --read` exists in pelican 7.25.0, and the
+current namespace's `PublicRead` / `Listing` advertisement. Not verified: that
+any origin accepts these read tokens, since no protected namespace exists to
+try one against.
 
 ## Deploying migration 0019
 

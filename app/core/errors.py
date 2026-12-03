@@ -160,6 +160,24 @@ class VisibilityChangeNotAllowed(AppError):
     code = "visibility_change_not_allowed"
 
 
+class ReadTokensDisabled(AppError):
+    """Read tokens exist as a feature but are switched off on this
+    deployment (`read_tokens.enabled` in the namespaces file). Only ever
+    answered to a caller who may read the entry; anyone else gets
+    entry_not_found first. Retrying does not help."""
+
+    status_code = 409
+    code = "read_tokens_disabled"
+
+
+class ReadTokenUnsupported(AppError):
+    """The entry's object is in a store this Library holds no signing key
+    for (not in the namespaces file), so it cannot mint a token for it."""
+
+    status_code = 409
+    code = "read_token_unsupported"
+
+
 class SequenceNotFound(AppError):
     status_code = 404
     code = "sequence_not_found"

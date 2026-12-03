@@ -107,7 +107,10 @@ identity (`sub`) that requested the upload; every other caller gets the
 answer they would get if it did not exist, on exact queries, similarity
 search and `/v1/stats`. Query hits carry `visibility` and an opaque
 `entry_id`. The owner can make a private entry public with
-`PATCH /v1/entries/{entry_id}` (`{"visibility": "public"}`, one-way). Details, decisions and the 0019 deploy/rollback steps:
+`PATCH /v1/entries/{entry_id}` (`{"visibility": "public"}`, one-way).
+`POST /v1/entries/{entry_id}/read-token` (a read-only token for one object) is
+built but disabled (`409 read_tokens_disabled`) until private objects have a
+protected OSDF namespace; today the file itself is publicly readable. Details, decisions and the 0019 deploy/rollback steps:
 `deploy/jetstream2/docs/private-entries.md`.
 
 ### Retention & identity

@@ -5,7 +5,9 @@ and an id of an entry the caller may not read are answered identically
 (404 entry_not_found), so these routes never confirm that someone else's
 private entry exists.
 
-PATCH /v1/entries/{entry_id}  -> the owner makes a private entry public
+PATCH /v1/entries/{entry_id}             -> the owner makes a private entry public
+POST  /v1/entries/{entry_id}/read-token  -> read-only token for the entry's one
+                                            object (off unless enabled)
 """
 
 from __future__ import annotations
@@ -18,9 +20,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.auth.access import CurrentPrincipal
 from app.auth.device_route import PolicyRoute
 from app.db.session import get_session
-from app.schemas.entries import EntryResponse, EntryUpdate
+from app.schemas.entries import EntryResponse, EntryUpdate, ReadTokenResponse
+from app.services.deps import get_read_token_service
 from app.services.entry_access import EntryRecord, Viewer
-from app.services.entry_service import set_visibility
+from app.services.entry_service import require_readable_entry, set_visibility
+from app.services.read_token_service import ReadTokenService
 
 router = APIRouter(prefix="/v1/entries", tags=["entries"], route_class=PolicyRoute)
 
@@ -89,3 +93,48 @@ async def update_entry(
         session, str(entry_id), body.visibility, Viewer.from_principal(principal)
     )
     return entry_response(entry)
+
+
+@router.post(
+    "/{entry_id}/read-token",
+    response_model=ReadTokenResponse,
+    summary="Read token for one entry's object (disabled by default)",
+    responses={
+        **NOT_FOUND,
+        401: {
+            "description": (
+                "`unauthenticated`: read tokens are only issued to a "
+                "signed-in user."
+            )
+        },
+        409: {
+            "description": (
+                "`read_tokens_disabled`: the feature exists but is switched "
+                "off on this deployment; no token is issued to anyone and "
+                "retrying does not help. Only answered to a caller who may "
+                "read the entry. `read_token_unsupported`: the entry's "
+                "object is in a store the Library cannot issue tokens for."
+            )
+        },
+        503: {"description": "`token_issuance_failed`: signing failed; retry."},
+    },
+)
+async def create_read_token(
+    entry_id: UUID,
+    principal: CurrentPrincipal,
+    session: AsyncSession = Depends(get_session),
+    svc: ReadTokenService = Depends(get_read_token_service),
+) -> ReadTokenResponse:
+    """A short-lived, read-only OSDF token scoped to this entry's one object.
+
+    Intended for private entries stored in a protected namespace. The caller
+    must be allowed to read the entry; that check comes first, so a caller
+    who is not gets 404 entry_not_found whether or not the feature is
+    enabled, exactly as for an id that does not exist.
+
+    **This feature is disabled by default.** While it is disabled the answer
+    for a caller who may read the entry is 409 `read_tokens_disabled`."""
+    viewer = Viewer.from_principal(principal)
+    entry = await require_readable_entry(session, str(entry_id), viewer)
+    issued = await svc.issue(entry, viewer)
+    return ReadTokenResponse(read_token=issued.token, expires_at=issued.expires_at)

@@ -184,6 +184,13 @@ routes:
         credentials: [bearer, device, admin_key] # keep admin_key until cron has a token credential
         stale_claims: deny
 
+  # POST /v1/device/{user_code}/reject: the portal's device page cancels a
+  # waiting device login. Token-less by design (the person has not signed in
+  # yet) and able to do nothing but cancel; rate-limited per client address
+  # in the handler (device_flow.rejects_per_minute_per_ip), in every mode.
+  - match: {path: "/v1/device/**"}
+    public: true
+    optional: true
   - match: {path: /healthz}
     public: true
   - match: {path: /v1/stats}
@@ -210,3 +217,11 @@ device_flow:
   max_pending_total: 50
   max_pending_per_ip: 2
   starts_per_minute_per_ip: 5
+  # The web portal. When set, a device login tells people to open
+  #   <portal_base_url>/device?code=<user_code>
+  # (the portal signs them in, checks enrolment, then sends them to the
+  # identity provider's device page) and shows the link above as a fallback.
+  # Unset: only the link above is shown.
+  # portal_base_url: "https://portal.example.org"
+  # Calls to POST /v1/device/{user_code}/reject allowed per client address.
+  rejects_per_minute_per_ip: 30

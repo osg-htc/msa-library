@@ -39,6 +39,16 @@ class Unauthenticated(AppError):
     code = "unauthenticated"
 
 
+class LoginRejected(AppError):
+    """A device login that was waiting for approval was rejected on the
+    approval page (POST /v1/device/{user_code}/reject). Reported in-band on
+    the held connection, like every device-login failure. Running the request
+    again starts a new login."""
+
+    status_code = 401
+    code = "login_rejected"
+
+
 class Forbidden(AppError):
     """Valid identity, but no access tier of the route is satisfied. `extra`
     carries the enrollment flow. Retrying does not help."""

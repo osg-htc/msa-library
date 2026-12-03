@@ -36,6 +36,7 @@ import json
 import logging
 from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import AsyncExitStack
+from dataclasses import dataclass
 from typing import Any
 
 from fastapi import HTTPException, Request, Response
@@ -54,6 +55,7 @@ from app.core.auth_config import RouteEntry
 from app.core.errors import (
     AppError,
     IdpUnavailable,
+    LoginRejected,
     LoginUnavailable,
     RateLimited,
     Unauthenticated,
@@ -164,7 +166,15 @@ async def _start(
                 "started; retry shortly.",
                 headers={"Retry-After": "30"},
             ) from e
-        url = runtime.config.device_login_url(entry, grant.user_code, route_path)
+        # The identity provider's own page (what was always printed), and,
+        # when a portal is configured, its landing page as the one to open.
+        idp_url = runtime.config.device_login_url(entry, grant.user_code, route_path)
+        portal_url = runtime.config.portal_device_url(grant.user_code)
+        links = _Links(url=portal_url or idp_url, fallback=idp_url if portal_url else None)
+        # From here the waiting login can be cancelled by its user code
+        # (POST /v1/device/{user_code}/reject); the stream's `finally`
+        # unregisters it.
+        rejected = runtime.device.register(grant.user_code)
     except BaseException:
         runtime.device.remove(ip)
         record_device_flow_pending(-1)
@@ -174,10 +184,40 @@ async def _start(
     request.scope[DEVICE_FLOW_SCOPE_KEY] = True
     record_device_flow("started")
     return AbortableStreamingResponse(
-        _stream(request, runtime, original, grant, url, ip, ndjson=ndjson),
+        _stream(request, runtime, original, grant, links, rejected, ip, ndjson=ndjson),
         media_type=NDJSON if ndjson else "text/plain; charset=utf-8",
         headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
     )
+
+
+@dataclass(frozen=True)
+class _Links:
+    """What the person is told to open. `fallback` is set only when a portal
+    is configured: then `url` is the portal's device page and `fallback` the
+    identity provider's own."""
+
+    url: str
+    fallback: str | None = None
+
+
+async def _sleep_unless_rejected(
+    sleep: Callable[[float], Any], seconds: float, rejected: asyncio.Event
+) -> None:
+    """Wait `seconds`, or until the login is rejected, whichever is first."""
+    if rejected.is_set():
+        return
+    pause = asyncio.ensure_future(sleep(seconds))
+    signal = asyncio.ensure_future(rejected.wait())
+    try:
+        await asyncio.wait({pause, signal}, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for task in (pause, signal):
+            if not task.done():
+                task.cancel()
+        # Let the cancellations land, and surface a failure of `sleep` itself.
+        await asyncio.gather(pause, signal, return_exceptions=True)
+    if pause.done() and not pause.cancelled() and pause.exception() is not None:
+        raise pause.exception()
 
 
 def _event(obj: dict[str, Any]) -> bytes:
@@ -229,7 +269,8 @@ async def _stream(
     runtime: AuthRuntime,
     original: Handler,
     grant: DeviceAuthorization,
-    url: str,
+    links: _Links,
+    rejected: asyncio.Event,
     ip: str,
     *,
     ndjson: bool,
@@ -242,15 +283,22 @@ async def _stream(
     outcome = "disconnected"
     try:
         if ndjson:
-            yield _event({
-                "event": "auth_required", "url": url, "user_code": grant.user_code,
-                "expires_in": int(wait),
-            })
+            event: dict[str, Any] = {"event": "auth_required", "url": links.url}
+            if links.fallback is not None:
+                event["fallback_url"] = links.fallback
+            yield _event({**event, "user_code": grant.user_code, "expires_in": int(wait)})
         else:
             minutes = max(1, round(wait / 60))
+            fallback = (
+                "If that page is unavailable, use the identity provider directly:\n\n"
+                f"  {links.fallback}\n\n"
+                if links.fallback is not None
+                else ""
+            )
             yield (
                 "To continue, open this link and approve the request:\n\n"
-                f"  {url}\n\n"
+                f"  {links.url}\n\n"
+                f"{fallback}"
                 f"Waiting for authentication (expires in {minutes} min) "
             ).encode()
 
@@ -261,7 +309,13 @@ async def _stream(
         access_token: str | None = None
         failure = "timeout"
         while runtime.monotonic() < deadline:
-            await sleep(interval)
+            await _sleep_unless_rejected(sleep, interval, rejected)
+            if rejected.is_set():
+                # Rejected on the approval page: stop here. The identity
+                # provider is not polled again, so no token is ever fetched
+                # for this login even if the code is approved there later.
+                failure = "rejected"
+                break
             poll = await runtime.oidc.poll_device(grant.device_code)
             if poll.status == "approved" and poll.access_token:
                 access_token = poll.access_token
@@ -289,13 +343,18 @@ async def _stream(
                 failure = "userinfo_" + info.status
 
         if claims is None:
-            outcome = failure if failure in ("denied", "expired", "timeout") else "denied"
+            outcome = (
+                failure if failure in ("denied", "expired", "timeout", "rejected") else "denied"
+            )
             message = {
                 "denied": "The login was denied.",
                 "expired": "The login link expired before it was approved.",
                 "timeout": "The login was not approved in time.",
+                "rejected": "The request was rejected.",
             }.get(failure, "The login could not be completed.")
-            err = Unauthenticated(f"{message} Run the request again to get a new link.")
+            err: AppError = (LoginRejected if failure == "rejected" else Unauthenticated)(
+                f"{message} Run the request again to get a new link."
+            )
             record_app_error(err.code)
             if not ndjson:
                 yield b"\n"
@@ -334,6 +393,7 @@ async def _stream(
         else:
             yield _event(body) if body is not None else b""
     finally:
+        runtime.device.unregister(grant.user_code, rejected)
         runtime.device.remove(ip)
         record_device_flow_pending(-1)
         record_device_flow(outcome)

@@ -30,6 +30,7 @@ in and a valid key is also present, the key is tried.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import logging
@@ -127,12 +128,45 @@ class DeviceFlowRequired(Exception):
         self.route_path = route_path
 
 
+def normalize_user_code(code: str) -> str:
+    """A device user code as the registry keys it: surrounding whitespace
+    dropped, case folded. Codes are shown to people and typed back, so
+    'abc-def' and 'ABC-DEF' are the same code."""
+    return code.strip().casefold()
+
+
 @dataclass
 class DeviceFlowState:
-    """Counters for held device-login connections (caps in auth.yaml)."""
+    """Held device-login connections: counters (caps in auth.yaml) and, by
+    user code, the handle that lets a waiting login be cancelled."""
 
     pending_total: int = 0
     pending_per_ip: dict[str, int] = field(default_factory=dict)
+    # normalised user code -> set once the login has been rejected. An entry
+    # exists exactly while a request is waiting on that code.
+    _rejections: dict[str, asyncio.Event] = field(default_factory=dict, repr=False)
+
+    def register(self, user_code: str) -> asyncio.Event:
+        """Start tracking a waiting login. Returns the event its wait loop
+        watches; `reject()` sets it."""
+        event = asyncio.Event()
+        self._rejections[normalize_user_code(user_code)] = event
+        return event
+
+    def unregister(self, user_code: str, event: asyncio.Event) -> None:
+        key = normalize_user_code(user_code)
+        if self._rejections.get(key) is event:
+            del self._rejections[key]
+
+    def reject(self, user_code: str) -> bool:
+        """Cancel the waiting login with this code, if there is one. All this
+        can ever do is end a wait: it grants nothing and returns only whether
+        something was waiting (for the server's own log, never for a caller)."""
+        event = self._rejections.get(normalize_user_code(user_code))
+        if event is None:
+            return False
+        event.set()
+        return True
 
     def add(self, ip: str) -> None:
         self.pending_total += 1
@@ -171,6 +205,7 @@ class AuthRuntime:
         self.concurrency = ConcurrencyLimiter()
         self.device = DeviceFlowState()
         self.device_starts = RateLimiter(clock=monotonic)
+        self.device_rejects = RateLimiter(clock=monotonic)
         self.monotonic = monotonic
         self.sleep = sleep
         self.bound: dict[tuple[str, str], RouteEntry] = {}

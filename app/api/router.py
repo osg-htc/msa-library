@@ -12,6 +12,7 @@ from app.api import (
     routes_admin,
     routes_auth_admin,
     routes_classification_admin,
+    routes_device,
     routes_entries,
     routes_health,
     routes_ingestion,
@@ -28,6 +29,7 @@ api_router.include_router(routes_stats.router)  # public, no auth
 api_router.include_router(routes_query.router)
 api_router.include_router(routes_query_v2.router)  # public; v1 + similarity opt-in
 api_router.include_router(routes_ingestion.router)
+api_router.include_router(routes_device.router)  # token-less, rate-limited by IP
 api_router.include_router(routes_entries.router)
 api_router.include_router(routes_user.router)
 api_router.include_router(routes_admin.router)

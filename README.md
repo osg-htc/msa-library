@@ -101,6 +101,11 @@ OSPool job ──HTTP──> FastAPI (this repo) ──> PostgreSQL
   `species`, `source`, `visibility`, `classified`. Same access as
   `/v1/query`; a signed-in caller also sees their own private entries.
   See `deploy/jetstream2/docs/private-entries.md`, "Browsing".
+- `POST /v1/device/{user_code}/reject` — the portal's device page cancels a
+  device login that is waiting for approval. No token, always 204, can only
+  cancel, rate-limited per address. With `device_flow.portal_base_url` set,
+  device logins point people at `<portal>/device?code=<user_code>` first
+  (`deploy/jetstream2/docs/auth.md`, "Interactive device login").
 - `GET /healthz` — DB ping, no auth. `GET /v1/stats` is public too.
 
 ### Visibility

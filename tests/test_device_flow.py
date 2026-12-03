@@ -464,3 +464,252 @@ async def test_refused_client_is_reported_as_a_server_fault(
     assert REGISTRY.get_sample_value(
         "af3cache_device_flow_total", {"result": "idp_rejected"}) == before + 1
     assert app.state.auth.device.pending_total == 0
+
+
+# --- portal link ---------------------------------------------------------------------
+
+PORTAL = "https://portal.example.org"
+
+
+def _portal_doc(base: str = PORTAL) -> dict:
+    doc = base_auth_doc()
+    doc["device_flow"]["portal_base_url"] = base
+    return doc
+
+
+async def test_portal_link_comes_first_with_the_idp_link_as_fallback(
+    client, install_auth, fake_cilogon
+):
+    install_auth(_portal_doc())
+    r = await asgi_request(app, "POST", "/v2/query", json=Q)
+    code = fake_cilogon.last_user_code
+    assert r.status == 200 and r.complete
+    assert r.text.startswith(
+        "To continue, open this link and approve the request:\n\n"
+        f"  {PORTAL}/device?code={code}\n\n"
+        "If that page is unavailable, use the identity provider directly:\n\n"
+        f"  {ISSUER}/device/?user_code={code}\n\n"
+        "Waiting for authentication (expires in 10 min) "
+    )
+    assert "Authenticated." in r.text and r.last_json()["results"][0]["found"] is False
+
+
+async def test_portal_link_in_ndjson(client, install_auth, fake_cilogon):
+    install_auth(_portal_doc(PORTAL + "/"))  # a trailing slash is tolerated
+    r = await asgi_request(app, "POST", "/v2/query", json=Q, headers=NDJSON)
+    code = fake_cilogon.last_user_code
+    assert json.loads(r.lines[0]) == {
+        "event": "auth_required",
+        "url": f"{PORTAL}/device?code={code}",
+        "fallback_url": f"{ISSUER}/device/?user_code={code}",
+        "user_code": code,
+        "expires_in": 600,
+    }
+    assert json.loads(r.lines[-1])["event"] == "result"  # polling is unchanged
+
+
+async def test_portal_fallback_is_the_routes_own_link(client, install_auth, fake_cilogon):
+    doc = _portal_doc()
+    _route(doc, "/v2/query")["device_login_url"] = (
+        "https://example.org/login?user_code={user_code}"
+    )
+    install_auth(doc)
+    r = await asgi_request(app, "POST", "/v2/query", json=Q, headers=NDJSON)
+    first = json.loads(r.lines[0])
+    assert first["url"] == f"{PORTAL}/device?code={fake_cilogon.last_user_code}"
+    assert first["fallback_url"] == (
+        f"https://example.org/login?user_code={fake_cilogon.last_user_code}"
+    )
+
+
+async def test_without_a_portal_nothing_changes(client, install_auth, fake_cilogon):
+    install_auth()
+    text = (await asgi_request(app, "POST", "/v2/query", json=Q)).text
+    assert "unavailable" not in text and "portal" not in text
+    r = await asgi_request(app, "POST", "/v2/query", json=Q, headers=NDJSON)
+    assert set(json.loads(r.lines[0])) == {"event", "url", "user_code", "expires_in"}
+
+
+def test_portal_link_encodes_the_code_and_validates_the_base():
+    import pytest
+
+    from app.core.auth_config import AuthConfigError, parse_auth_config
+
+    cfg = parse_auth_config(_portal_doc())
+    assert cfg.portal_device_url("AB C/&?") == f"{PORTAL}/device?code=AB%20C%2F%26%3F"
+    assert parse_auth_config(base_auth_doc()).portal_device_url("X") is None
+    for bad in ("portal.example.org", "ftp://portal.example.org", f"{PORTAL}/?x=1",
+                f"{PORTAL}/{{user_code}}", "https://portal example.org"):
+        with pytest.raises(AuthConfigError):
+            parse_auth_config(_portal_doc(bad))
+
+
+# --- rejecting a pending login ---------------------------------------------------------
+
+
+async def _reject(code: str, *, client_ip: str = "198.51.100.7"):
+    return await asgi_request(
+        app, "POST", f"/v1/device/{code}/reject", client=(client_ip, 40000)
+    )
+
+
+def _pending_forever(install_auth, fake_cilogon, **device_flow):
+    doc = base_auth_doc()
+    doc["device_flow"].update(device_flow)
+    runtime = install_auth(doc)
+    fake_cilogon.device_outcome = "pending"
+    fake_cilogon.device_interval = 5
+    return runtime
+
+
+def _reject_during_sleep(runtime, fake_cilogon, *, on_sleep: int, code=lambda c: c):
+    """Make the Nth wait between polls the moment the portal rejects."""
+    inner = runtime.sleep
+    seen = {"sleeps": 0, "polls_at_reject": None, "response": None}
+
+    async def sleep(seconds: float) -> None:
+        seen["sleeps"] += 1
+        if seen["sleeps"] == on_sleep:
+            seen["polls_at_reject"] = fake_cilogon.calls["token"]
+            seen["response"] = await _reject(code(fake_cilogon.last_user_code))
+        await inner(seconds)
+
+    runtime.sleep = sleep
+    return seen
+
+
+async def test_rejected_login_ends_at_once_and_is_not_polled_again(
+    client, install_auth, fake_cilogon
+):
+    runtime = _pending_forever(install_auth, fake_cilogon)
+    seen = _reject_during_sleep(runtime, fake_cilogon, on_sleep=3)
+
+    r = await asgi_request(app, "POST", "/v2/query", json=Q, headers=NDJSON)
+
+    err = await _failed(r, 401, "login_rejected")
+    assert err["message"].startswith("The request was rejected.")
+    assert seen["response"].status == 204
+    # two polls happened before the rejection; none after it
+    assert seen["polls_at_reject"] == 2 and fake_cilogon.calls["token"] == 2
+    assert seen["sleeps"] == 3  # the wait it was rejected in was the last
+    assert not fake_cilogon.issued_device_tokens
+    # the slot and the registry entry are released
+    assert runtime.device.pending_total == 0 and runtime.device._rejections == {}
+    assert [json.loads(ln)["event"] for ln in r.lines] == [
+        "auth_required", "waiting", "waiting", "error",
+    ]
+
+
+async def test_rejected_login_is_readable_as_text(client, install_auth, fake_cilogon):
+    runtime = _pending_forever(install_auth, fake_cilogon)
+    _reject_during_sleep(runtime, fake_cilogon, on_sleep=1)
+    r = await asgi_request(app, "POST", "/v2/query", json=Q)
+    assert not r.complete
+    assert "Sign-in was not completed. The request was rejected." in r.text
+    assert fake_cilogon.calls["token"] == 0
+
+
+async def test_user_code_is_matched_case_insensitively(client, install_auth, fake_cilogon):
+    for mangle in (str.lower, str.swapcase, lambda c: f"  {c.lower()} "):
+        runtime = _pending_forever(install_auth, fake_cilogon)
+        _reject_during_sleep(runtime, fake_cilogon, on_sleep=1, code=mangle)
+        r = await asgi_request(app, "POST", "/v2/query", json=Q, headers=NDJSON)
+        await _failed(r, 401, "login_rejected")
+
+
+async def test_rejection_wakes_a_login_that_is_waiting(client, install_auth, fake_cilogon):
+    """With a real, long wait between polls the rejection does not have to
+    wait for it to end."""
+    import asyncio
+    import time
+
+    runtime = _pending_forever(install_auth, fake_cilogon)
+    waiting = asyncio.Event()
+
+    async def long_sleep(seconds: float) -> None:
+        waiting.set()
+        await asyncio.sleep(30)
+
+    runtime.sleep = long_sleep
+
+    async def press_reject():
+        await waiting.wait()  # the login is now parked between polls
+        return await _reject(fake_cilogon.last_user_code)
+
+    t0 = time.monotonic()
+    r, rejected = await asyncio.gather(
+        asgi_request(app, "POST", "/v2/query", json=Q, headers=NDJSON), press_reject()
+    )
+    assert time.monotonic() - t0 < 5
+    assert rejected.status == 204
+    await _failed(r, 401, "login_rejected")
+    assert fake_cilogon.calls["token"] == 0
+
+
+async def test_reject_answers_204_whatever_the_code(client, install_auth, fake_cilogon):
+    """A waiting code, an unknown one, a finished one and junk: the same
+    response, so the endpoint cannot be used to test which codes exist."""
+    runtime = _pending_forever(install_auth, fake_cilogon)
+    seen = _reject_during_sleep(runtime, fake_cilogon, on_sleep=1)
+    await asgi_request(app, "POST", "/v2/query", json=Q, headers=NDJSON)
+    matched = seen["response"]
+    finished = fake_cilogon.last_user_code
+
+    others = [
+        await _reject(code)
+        for code in ("ABC-DEF-999", finished, "x", "%20", "a" * 500, "..%2F..%2Fetc")
+    ]
+    for r in (matched, *others):
+        assert (r.status, r.body, r.complete) == (204, b"", True)
+        assert r.headers == matched.headers
+    assert "content-type" not in matched.headers
+
+
+async def test_reject_can_only_cancel(client, install_auth, fake_cilogon):
+    """Rejecting never approves, and a login that already succeeded is not
+    undone or affected."""
+    install_auth()
+    fake_cilogon.pending_polls = 0
+    r = await asgi_request(app, "POST", "/v2/query", json=Q, headers=NDJSON)
+    assert json.loads(r.lines[-1])["event"] == "result"
+    assert (await _reject(fake_cilogon.last_user_code)).status == 204
+
+    # a pending login that is rejected is never run and never gets a token
+    runtime = _pending_forever(install_auth, fake_cilogon)
+    _reject_during_sleep(runtime, fake_cilogon, on_sleep=1)
+    r = await asgi_request(app, "POST", "/v1/uploads/request", json=UPLOAD, headers=NDJSON)
+    await _failed(r, 401, "login_rejected")
+    assert not any(json.loads(ln)["event"] == "result" for ln in r.lines)
+
+
+async def test_reject_is_rate_limited_per_address(client, install_auth, fake_cilogon):
+    install_auth()
+    statuses = [(await _reject("ABC-DEF-001")).status for _ in range(31)]
+    assert statuses == [204] * 30 + [429]
+    limited = await _reject("ABC-DEF-001")
+    assert limited.status == 429 and limited.headers["retry-after"] == "60"
+    assert json.loads(limited.body)["error"]["code"] == "rate_limited"
+    # another address is unaffected
+    assert (await _reject("ABC-DEF-001", client_ip="198.51.100.8")).status == 204
+
+
+async def test_a_limited_address_cannot_cancel(client, install_auth, fake_cilogon):
+    runtime = _pending_forever(install_auth, fake_cilogon, rejects_per_minute_per_ip=2,
+                               max_wait_seconds=15)
+    for _ in range(2):
+        assert (await _reject("nope")).status == 204
+    seen = _reject_during_sleep(runtime, fake_cilogon, on_sleep=1)
+    r = await asgi_request(app, "POST", "/v2/query", json=Q, headers=NDJSON)
+    assert seen["response"].status == 429
+    err = await _failed(r, 401, "unauthenticated")  # it ran to its timeout instead
+    assert "in time" in err["message"]
+
+
+async def test_reject_needs_no_credential_and_is_limited_in_every_mode(client):
+    """Default harness policy (`enabled: false`): no device logins exist, the
+    endpoint still answers 204 and still enforces its own limit."""
+    bound = app.state.auth.bound[("/v1/device/{user_code}/reject", "POST")]
+    assert bound.public and bound.match.path == "/v1/device/**"
+    ip = "198.51.100.77"
+    statuses = [(await _reject("ABC-DEF-001", client_ip=ip)).status for _ in range(31)]
+    assert statuses == [204] * 30 + [429]

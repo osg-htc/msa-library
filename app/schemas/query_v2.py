@@ -50,7 +50,8 @@ class SimilarityStats(BaseModel):
     target_length: int
     bitscore: float
     evalue: float
-    source_database: Literal["ephemeral", "nightly", "delta"]
+    # "private": the hit came from the caller's own private entries.
+    source_database: Literal["ephemeral", "nightly", "delta", "private"]
 
     @classmethod
     def from_hit(cls, hit: SimilarityHit) -> SimilarityStats:

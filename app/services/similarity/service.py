@@ -4,6 +4,19 @@ Nothing here knows which HTTP route called it. The route hands in a normalized
 sequence and gets back filtered, deduplicated, ranked SimilarityHit objects
 keyed by seq_hash, which it resolves to metadata through the SAME lookup the
 exact-match path uses.
+
+Two kinds of target are searched and their RAW rows merged before the one
+filter/dedup/rank/cap step (ranking.select_hits):
+
+  * the public target(s): ephemeral, or nightly + delta. Public sequences
+    only, the same for every caller.
+  * the caller's private target: sequences with an entry this `viewer` may
+    read that is not public, built for this request in its temp workdir.
+
+A private sequence is thus only ever in a database searched for a caller who
+may read it. For anyone else no private target exists, so the raw rows, and
+everything computed from them (which hits, order, scores, count), are exactly
+what they would be if the private entry had never been uploaded.
 """
 
 from __future__ import annotations
@@ -30,7 +43,9 @@ from app.core.metrics import (
     SIMILARITY_WAITING,
     record_similarity,
     record_similarity_build,
+    record_similarity_stage,
 )
+from app.services.entry_access import NO_VIEWER, Viewer
 from app.services.similarity.builders import (
     DELTA_LINK,
     MANIFEST,
@@ -41,6 +56,7 @@ from app.services.similarity.builders import (
     NightlyBuilder,
     resolve_generation,
 )
+from app.services.similarity.database import dump_private_targets
 from app.services.similarity.mmseqs import MmseqsError, MmseqsRunner, parse_results
 from app.services.similarity.models import (
     Manifest,
@@ -54,6 +70,8 @@ from app.services.similarity.ranking import select_hits
 log = logging.getLogger("af3cache.similarity")
 
 _WORKDIR_PREFIX = "query_similarity_"
+_PRIVATE_FASTA = "private-target-sequences.fa"
+_PRIVATE_DB = "privateTargetDB"
 
 
 class SimilarityRuntime:
@@ -89,7 +107,11 @@ class SimilarityRuntime:
 
 class SimilarityServiceBase(abc.ABC):
     @abc.abstractmethod
-    async def query_similarity(self, sequence: str) -> list[SimilarityHit]: ...
+    async def query_similarity(
+        self, sequence: str, viewer: Viewer = NO_VIEWER
+    ) -> list[SimilarityHit]:
+        """Neighbours of `sequence` among public sequences and the private
+        ones `viewer` may read. The default viewer has no identity."""
 
 
 class StubSimilarityService(SimilarityServiceBase):
@@ -102,9 +124,13 @@ class StubSimilarityService(SimilarityServiceBase):
         self.hits = list(hits or [])
         self.error = error
         self.calls: list[str] = []
+        self.viewers: list[Viewer] = []
 
-    async def query_similarity(self, sequence: str) -> list[SimilarityHit]:
+    async def query_similarity(
+        self, sequence: str, viewer: Viewer = NO_VIEWER
+    ) -> list[SimilarityHit]:
         self.calls.append(sequence)
+        self.viewers.append(viewer)
         if self.error is not None:
             raise self.error
         return list(self.hits)
@@ -131,7 +157,9 @@ class SimilarityService(SimilarityServiceBase):
 
     # --- query path ----------------------------------------------------------
 
-    async def query_similarity(self, sequence: str) -> list[SimilarityHit]:
+    async def query_similarity(
+        self, sequence: str, viewer: Viewer = NO_VIEWER
+    ) -> list[SimilarityHit]:
         cfg = self.rt.cfg
         if not cfg.search_enabled:
             record_similarity("disabled")
@@ -141,9 +169,9 @@ class SimilarityService(SimilarityServiceBase):
         SIMILARITY_INFLIGHT.inc()
         try:
             if cfg.db_mode == "snapshot":
-                res = await self._search_snapshot(sequence)
+                res = await self._search_snapshot(sequence, viewer)
             else:
-                res = await self._search_ephemeral(sequence)
+                res = await self._search_ephemeral(sequence, viewer)
         except MmseqsError as e:
             elapsed = time.monotonic() - t0
             record_similarity(e.reason, elapsed)
@@ -186,7 +214,7 @@ class SimilarityService(SimilarityServiceBase):
             dir=str(cfg.tmp_root) if cfg.tmp_root else None,
         )
 
-    async def _search_ephemeral(self, sequence: str) -> _SearchResult:
+    async def _search_ephemeral(self, sequence: str, viewer: Viewer) -> _SearchResult:
         cfg = self.rt.cfg
         tmp = await self._workdir()
         work = Path(tmp.name)
@@ -197,9 +225,13 @@ class SimilarityService(SimilarityServiceBase):
                 "similarity ephemeral: targets=%d residues=%d indexed=%s workdir=%s",
                 stats.sequence_count, stats.residue_count, cfg.ephemeral_index, work.name,
             )
-            if target_db is None:
+            raw: list[SimilarityHit] = []
+            if target_db is not None:
+                raw = await self._search_against(work, sequence, target_db, "ephemeral")
+            private = await self._search_private(work, sequence, viewer)
+            if target_db is None and private is None:
                 return _SearchResult([], 0, "empty_targets")
-            raw = await self._search_against(work, sequence, target_db, "ephemeral")
+            raw += private or []
             return _SearchResult(select_hits(raw, self.rt.thresholds), len(raw), "no_hit")
         finally:
             # Runs on success, no hits, Postgres error, mmseqs error, parse
@@ -207,7 +239,7 @@ class SimilarityService(SimilarityServiceBase):
             await asyncio.to_thread(tmp.cleanup)
             log.debug("similarity ephemeral: removed workdir %s", work.name)
 
-    async def _search_snapshot(self, sequence: str) -> _SearchResult:
+    async def _search_snapshot(self, sequence: str, viewer: Viewer) -> _SearchResult:
         root = self.rt.cfg.db_root
         # Resolve BOTH links once, before any mmseqs call, and use the concrete
         # generation dirs for the rest of the request.
@@ -246,9 +278,38 @@ class SimilarityService(SimilarityServiceBase):
                 "similarity snapshot: nightly=%s (%d raw) delta=%s (%d raw)",
                 nightly.name, n_nightly, delta.name if use_delta and delta else "none", n_delta,
             )
+            raw += await self._search_private(work, sequence, viewer) or []
             return _SearchResult(select_hits(raw, self.rt.thresholds), len(raw), "no_hit")
         finally:
             await asyncio.to_thread(tmp.cleanup)
+
+    async def _search_private(
+        self, work: Path, sequence: str, viewer: Viewer
+    ) -> list[SimilarityHit] | None:
+        """Raw hits among the private sequences `viewer` may read, or None
+        when there are none to search (always the case for a caller without
+        an identity, for whom not even a query is issued).
+
+        The target is built here, in this request's workdir, from Postgres as
+        it is now: unindexed (it is small and used once) and removed with the
+        workdir. Its rows are merged with the public rows BEFORE ranking, so
+        a private hit competes for a place exactly as a public one does."""
+        if not viewer.identified:
+            return None
+        fasta = work / _PRIVATE_FASTA
+        t0 = time.monotonic()
+        stats = await dump_private_targets(self.session, fasta, viewer)
+        record_similarity_stage("dump_private", time.monotonic() - t0)
+        if stats.sequence_count == 0:
+            return None
+        db = work / _PRIVATE_DB
+        await self.rt.runner.createdb(fasta, db)
+        hits = await self._search_against(work, sequence, db, "private")
+        log.info(
+            "similarity private: targets=%d residues=%d raw=%d",
+            stats.sequence_count, stats.residue_count, len(hits),
+        )
+        return hits
 
     async def _search_against(
         self, work: Path, sequence: str, target_db: Path, source: SourceDatabase

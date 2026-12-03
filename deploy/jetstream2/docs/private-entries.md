@@ -73,7 +73,7 @@ unspecified before.
 |---|---|
 | Exact query, v1 and v2 | public entries plus the caller's own private ones |
 | Access bump (`last_accessed_at`) | only for entries the caller can read, so only the owner's queries keep a private entry alive under idle eviction |
-| Similarity search (ephemeral, nightly, delta) | targets are sequences with an active **public** entry. A sequence held only privately is never a neighbour hit, for its owner either: private entries are exact-match only |
+| Similarity search | public sequences for everyone, plus the caller's own private ones; see "Similarity search and private entries" below |
 | `GET /v1/stats` | counts public entries only; a sequence whose entries are all private is not a unique protein |
 | `msa_cache_lookup` view and the `anon` role | public entries only |
 | Admin routes, exporter, Grafana, pgweb, backups | unchanged; they cover private entries too |
@@ -100,8 +100,55 @@ The change is one-way. The response is the entry in the shape of a query hit.
 | Visibility already as requested | `200`, nothing changes |
 
 The upload record (`msa_ingestions.visibility`) follows the entry. The
-sequence becomes a similarity target at the next delta or nightly build (in
-`ephemeral` mode, on the next search).
+sequence becomes a similarity target for everyone at the next delta or
+nightly build (in `ephemeral` mode, on the next search). It leaves its
+owner's private target at once, so in snapshot mode the owner does not get it
+as a similar hit between the change and that build, like any newly public
+entry.
+
+## Similarity search and private entries
+
+`POST /v2/query` with `similarity_search` searches two kinds of target and
+merges their raw results before the one filter, rank and cap step:
+
+- **The public target(s)**: the ephemeral dump, or the nightly and delta
+  databases. Public sequences only, identical for every caller. Their files
+  and manifests under `SIMILARITY_DB_ROOT`, and the counts
+  `GET /v1/admin/similarity/status` reports, never include a private
+  sequence.
+- **The caller's private target**: sequences with an entry the caller may
+  read that is not public (the same read decision exact queries use). It is
+  dumped from Postgres and built for that one request, unindexed, inside the
+  request's temporary work directory, and deleted with it.
+
+So a caller who may read a private entry gets it as a similar hit on the
+same terms as a public one (same thresholds, ranking and cap of 5). Its hits
+carry `visibility: "private"`, `entry_id`, and
+`similarity.source_database: "private"`.
+
+For everyone else nothing changes, by construction rather than by filtering:
+no database searched on their behalf contains a sequence they cannot read.
+That matters because three things happen before any read check could run:
+`mmseqs` keeps only the top `--max-seqs` candidates, E-values depend on the
+size of the target database, and the result is capped. A hidden sequence in
+a shared database could take a slot from, or change the score of, a public
+hit; this design never puts one there. A caller with no identity (API key,
+anonymous) has no private target and no query is issued for one.
+
+Things to know:
+
+- **Freshness**: a private entry is searchable by its owner as soon as it is
+  published; it does not wait for a delta refresh.
+- **E-values of private hits** are relative to the small private target and
+  are not comparable with those of public hits. Ranking uses identity,
+  coverage and bitscore before E-value.
+- **Cost**: one extra indexed query per search by a signed-in caller, and,
+  only if they have private sequences, one small unindexed `mmseqs` run that
+  grows with how many they hold.
+- **Temporary files**: the private FASTA and database exist only in the
+  request's work directory. A hard kill mid-request can leave that directory
+  in the container's temp space until the container is recreated, as for the
+  public ephemeral dump.
 
 The `/v1/entries/**` routes admit CILogon tokens only (see
 `auth.yaml.example`): an API key has no identity and could never own an entry.

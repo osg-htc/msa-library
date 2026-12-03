@@ -19,7 +19,8 @@ from app.core.config import Settings
 
 log = logging.getLogger("af3cache.similarity")
 
-SourceDatabase = Literal["ephemeral", "nightly", "delta"]
+# "private": the per-request target of the caller's own private sequences.
+SourceDatabase = Literal["ephemeral", "nightly", "delta", "private"]
 BuildType = Literal["nightly", "delta"]
 
 DB_MODES = ("ephemeral", "snapshot")

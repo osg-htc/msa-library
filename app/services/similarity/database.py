@@ -4,11 +4,20 @@
 at least one ACTIVE, PUBLIC `msa_cache_entries` row, so every similarity hit
 resolves to metadata the query endpoint can actually serve.
 
-Public only, in every mode (ephemeral, nightly, delta): the indexes are shared
-between callers and hits are ranked and capped before the entry lookup, so a
-private sequence in an index could displace a public neighbour or show up in
-timing even though the lookup would drop it. A sequence held only privately
-is therefore never a similarity target, for its owner either. Rows are streamed through a
+Those dumps are public only, in every mode (ephemeral, nightly, delta). Three
+things happen before any "may this caller read it" check could run: mmseqs
+keeps the top --max-seqs prefilter candidates, E-values scale with the size
+of the target database, and ranking caps the result at max_hits. A private
+sequence inside a database searched for someone who cannot read it could
+therefore take a slot from, or re-score, a public hit. So private sequences
+never enter a shared database.
+
+A caller's own private sequences are searched from a separate target that is
+built for that one request from `dump_private_targets`: only sequences with
+an entry the caller may read that is not public
+(entry_access.readable_private_sql). It lives in the request's temp workdir
+and is deleted with it; nothing private is written under SIMILARITY_DB_ROOT
+and no manifest counts it. Rows are streamed through a
 server-side cursor and appended to the FASTA in chunks; the full table is never
 materialised in memory.
 
@@ -27,7 +36,7 @@ from pathlib import Path
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.services.entry_access import public_sql
+from app.services.entry_access import Viewer, public_sql, readable_private_sql
 
 log = logging.getLogger("af3cache.similarity.db")
 
@@ -69,6 +78,19 @@ select s.seq_hash, s.sequence
                       and e2.status = 'active'
                       and {public_sql("e2")}
                       and (e2.created_at > :since or e2.updated_at > :since)))
+"""
+
+# The caller's private target (one request, one viewer). {readable_private} is
+# entry_access.readable_private_sql for that viewer.
+PRIVATE_TARGETS_SQL = """
+select s.seq_hash, s.sequence
+  from public.msa_sequences s
+ where s.molecule_type = 'protein'
+   and exists (select 1
+                 from public.msa_cache_entries e
+                where e.sequence_id = s.id
+                  and e.status = 'active'
+                  and {readable_private})
 """
 
 # Captured in the SAME transaction as the nightly dump, immediately before it.
@@ -120,6 +142,19 @@ async def dump_delta_targets(
 ) -> DumpStats:
     return await _stream_fasta(
         session, DELTA_TARGETS_SQL, {"hwm": hwm, "since": since}, fasta_path
+    )
+
+
+async def dump_private_targets(
+    session: AsyncSession, fasta_path: Path, viewer: Viewer
+) -> DumpStats:
+    """Sequences with an active entry `viewer` may read that is not public.
+    A caller without an identity has none: no file, no query."""
+    if not viewer.identified:
+        return DumpStats(0, 0)
+    predicate, binds = readable_private_sql("e", viewer)
+    return await _stream_fasta(
+        session, PRIVATE_TARGETS_SQL.format(readable_private=predicate), binds, fasta_path
     )
 
 

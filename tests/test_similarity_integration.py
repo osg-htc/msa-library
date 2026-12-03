@@ -15,6 +15,7 @@ from sqlalchemy import text
 
 from app.core.hashing import sequence_hash
 from app.services.deps import get_similarity_runtime
+from app.services.entry_access import NO_VIEWER, Viewer
 from app.services.similarity.builders import DeltaBuilder, NightlyBuilder
 from app.services.similarity.service import SimilarityRuntime, SimilarityService
 from tests.similarity_fakes import make_config
@@ -121,3 +122,63 @@ async def test_v2_route_with_real_binary(client, db_session, tmp_path):
         assert res["match_type"] == "exact" and "similarity" not in res["hits"][0]
     finally:
         app.dependency_overrides.pop(get_similarity_runtime, None)
+
+
+# --- private entries (real ranking, real E-values) -------------------------------
+
+ALICE = Viewer(issuer="https://cilogon.test", sub="http://cilogon.org/serverE/users/1")
+BOB = Viewer(issuer="https://cilogon.test", sub="http://cilogon.org/serverE/users/2")
+BEST = _mutate(A, [3])  # 1 mismatch vs QUERY's 2: outranks every seeded public sequence
+
+
+async def _seed_private(db_session, seq: str, owner: Viewer) -> str:
+    h, sid = await _seed_sequence(db_session, seq)
+    await db_session.execute(
+        text(
+            "insert into public.msa_cache_entries (sequence_id, source, db_version, osdf_uri, "
+            "visibility, owner_issuer, owner_sub) "
+            "values (:sid, 'OSG-Generated', 'db1', :uri, 'private', :oiss, :osub)"
+        ),
+        {"sid": sid, "uri": f"osdf:///private-{h[:10]}.a3m", "oiss": owner.issuer,
+         "osub": owner.sub},
+    )
+    return h
+
+
+@pytest.mark.parametrize("mode", ["ephemeral", "snapshot"])
+async def test_private_neighbour_is_the_owners_alone(tmp_path, db_session, mode):
+    """With a real binary: the owner's best hit is their private sequence;
+    for another user, with or without private sequences of their own, and for
+    a caller with no identity, every hit and every score is exactly what it
+    was before that private entry existed."""
+    hashes = await _seed_all(db_session)
+    kw = {}
+    if mode == "snapshot":
+        kw = dict(db_mode="snapshot", nightly_build_enabled=True, delta_build_enabled=True)
+    rt = _rt(tmp_path, max_hits=2, **kw)  # a cap the public hits already fill
+    svc = SimilarityService(db_session, rt)
+    if mode == "snapshot":
+        await NightlyBuilder(db_session, rt.build_runner, rt.cfg).build()
+
+    bobs_own = await _seed_private(db_session, _mutate(A, [3, 100, 110]), BOB)
+    before = {v: await svc.query_similarity(QUERY, v) for v in (BOB, NO_VIEWER)}
+    assert [h.seq_hash for h in before[NO_VIEWER]] == [hashes["A"], hashes["B"]]
+    assert bobs_own in {h.seq_hash for h in before[BOB]}  # Bob does find his own
+
+    best = await _seed_private(db_session, BEST, ALICE)
+    if mode == "snapshot":
+        # a delta refresh after the private upload must not pick it up
+        m, _ = await DeltaBuilder(db_session, rt.build_runner, rt.cfg).build()
+        assert m.sequence_count == 0
+
+    alice = await svc.query_similarity(QUERY, ALICE)
+    assert alice[0].seq_hash == best and alice[0].source_database == "private"
+    assert len(alice) == 2 and alice[1].seq_hash == hashes["A"]  # took a slot from B
+
+    for viewer in (BOB, NO_VIEWER):
+        assert await svc.query_similarity(QUERY, viewer) == before[viewer]  # dataclass equality
+    if mode == "snapshot":
+        st = await svc.status()
+        # the three active public sequences (A, B, FRAGMENT): nothing private counted
+        assert st["nightly"]["sequence_count"] == 3
+    assert list((tmp_path / "tmp").glob("query_similarity_*")) == []

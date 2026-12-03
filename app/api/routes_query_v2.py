@@ -80,10 +80,22 @@ async def query_v2(
 ) -> QueryResponseV2:
     """/v1/query plus the opt-in similarity search.
 
-    Every hit carries `visibility` and `entry_id`. Private entries are
-    returned to their owner only, and only as exact matches: the similarity
-    indexes hold sequences that have a public entry, so a private sequence is
-    never a neighbour hit for anyone (its owner included)."""
+    Every hit carries `visibility` and `entry_id`, similar hits included.
+
+    Private entries are returned only to a caller who may read them (today:
+    their owner), as exact matches and as similar hits alike. For such a
+    caller a private sequence is a neighbour candidate on the same terms as a
+    public one: same thresholds, same ranking, same cap. Its hits carry
+    `visibility: "private"` and `similarity.source_database: "private"`.
+
+    For every other caller (another user, an API key, an anonymous caller)
+    the response is exactly what it would be if the private entry did not
+    exist: the same hits, in the same order, with the same scores. Private
+    sequences are searched from a target built for the one caller who may
+    read them and are never part of the shared search databases, so a hidden
+    sequence cannot take the place of a public hit.
+
+    A newly published private entry is searchable by its owner at once."""
     viewer = Viewer.from_principal(principal)
     if req.similarity_search:
         # Before any work, and regardless of whether the exact lookup will
@@ -133,7 +145,7 @@ async def query_v2(
         if req.similarity_search and expected_seq is not None and not grouped[order[0]]:
             h = order[0]
             with similarity_access.use():
-                sim_hits = await similarity.query_similarity(expected_seq)
+                sim_hits = await similarity.query_similarity(expected_seq, viewer)
             if sim_hits:
                 # Same metadata path as exact hits: active/enabled/idle/source
                 # filters and the access bump all apply to the neighbours.

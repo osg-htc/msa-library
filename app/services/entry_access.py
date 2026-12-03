@@ -88,6 +88,22 @@ def public_sql(alias: str) -> str:
     return readable_sql(alias, NO_VIEWER)[0]
 
 
+def readable_private_sql(
+    alias: str, viewer: Viewer, *, prefix: str = "viewer"
+) -> tuple[str, dict[str, str]]:
+    """`viewer may read <alias> AND it is not public` as (sql, binds): what a
+    caller can read beyond what everyone can. Always false for a caller
+    without an identity.
+
+    Derived from readable_sql, not written out separately, so an entry shared
+    with the viewer later counts here with no further change. Used to build
+    the per-request similarity target of a caller's own private sequences."""
+    if not viewer.identified:
+        return "false", {}
+    readable, binds = readable_sql(alias, viewer, prefix=prefix)
+    return f"({readable} and not ({public_sql(alias)}))", binds
+
+
 @dataclass(frozen=True)
 class EntryRecord:
     """An entry as the entries endpoints need it. Only ever built for a

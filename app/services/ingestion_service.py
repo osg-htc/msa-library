@@ -24,6 +24,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.errors import (
     AlreadyCached,
     IngestionNotFound,
+    PrivateRequiresIdentity,
+    PrivateUploadsUnavailable,
     SourceNotEnabled,
     TokenIssuanceError,
     UploadTooLarge,
@@ -40,6 +42,16 @@ from app.schemas.ingestion import (
 )
 from app.services.a3m_validator import A3mInvalid, A3mValidator
 from app.services.classifier import PENDING_CLASSIFICATION, Classifier
+from app.services.entry_access import (
+    NO_VIEWER,
+    PRIVATE,
+    PUBLIC,
+    Viewer,
+    may_act_on_ingestion,
+    owner_sql,
+    public_sql,
+    readable_sql,
+)
 from app.services.namespace_capacity import NamespaceCapacityGate
 from app.services.osdf_client import ObjectTooLarge, OsdfClient
 from app.services.sequence_service import SequenceService
@@ -54,6 +66,62 @@ _SLUG_RE = re.compile(r"[^a-z0-9]+")
 # hardcodes one" is a config mistake that startup cannot see (the template is
 # DB-overridable), so it is flagged the first time an upload hits it.
 _warned_hardcoded_template = False
+
+
+# msa_cache_entries has one unique index per visibility (migration 0019), so
+# the upsert names the one that applies.
+_ENTRY_CONFLICT_TARGET = {
+    PUBLIC: "(sequence_id, source, db_version) where visibility = 'public'",
+    PRIVATE: (
+        "(sequence_id, source, db_version, owner_issuer, owner_sub) "
+        "where visibility = 'private'"
+    ),
+}
+
+_PUBLISH_ENTRY_SQL = """
+    insert into public.msa_cache_entries
+      (sequence_id, source, db_version, osdf_uri,
+       a3m_size_bytes, a3m_sha256, n_sequences,
+       species, query_name,
+       visibility, owner_issuer, owner_sub,
+       status, last_accessed_at)
+    values (:sid, :src, :dv, :uri, :sz, :sha, :n,
+            :species, :qname,
+            :vis, :oiss, :osub,
+            'active', now())
+    on conflict {target} do update
+      set osdf_uri = excluded.osdf_uri,
+          a3m_size_bytes = excluded.a3m_size_bytes,
+          a3m_sha256 = excluded.a3m_sha256,
+          n_sequences = excluded.n_sequences,
+          species = excluded.species,
+          query_name = excluded.query_name,
+          owner_issuer = excluded.owner_issuer,
+          owner_sub = excluded.owner_sub,
+          status = 'active',
+          stale_since = null,
+          last_accessed_at = now(),
+          updated_at = now()
+    returning id
+"""
+
+# The columns the verify+publish pipeline reads from an ingestion row.
+_INGESTION_COLUMNS = """
+    status, seq_hash, source, db_version, molecule_type,
+    osdf_uri, declared_sha256, declared_size_bytes,
+    requested_sequence, reject_reason,
+    visibility, owner_issuer, owner_sub
+"""
+
+
+def _inflight_scope(visibility: str, owner: Viewer) -> tuple[str, dict[str, str]]:
+    """Which in-flight rows (alias `i`) a new request may reuse: public
+    requests share public rows; a private request only ever joins the same
+    owner's private row (mirrors the two in-flight unique indexes)."""
+    if visibility == PRIVATE:
+        owned, binds = owner_sql("i", owner, prefix="own")
+        return f"i.visibility = 'private' and {owned}", binds
+    return "i.visibility = 'public'", {}
 
 
 def source_slug(source: str) -> str:
@@ -172,6 +240,7 @@ class IngestionService:
         *,
         verified_requester: str | None = None,
         publish_source: str | None = None,
+        owner: Viewer = NO_VIEWER,
     ) -> UploadRequestResponse:
         """Issue a write token for a community upload.
 
@@ -183,8 +252,29 @@ class IngestionService:
         msa_ingestions.publish_source; the publish-time trigger (migration
         0018) publishes the entry under that source if it exists and is
         enabled. None = publish under the requested (community) source.
+
+        `owner` is the caller's verified identity (NO_VIEWER for key callers).
+        It is recorded on a NEW ingestion row whatever the visibility, and
+        copied to the entry at publish. `req.visibility` defaults to public;
+        private needs an owner. Everything that could tell this caller about
+        another user's private upload (the "already cached" answer, the reuse
+        of an in-flight row) is scoped to what the caller may read.
         """
         eff = await self.settings_service.effective()
+        private = req.visibility == PRIVATE
+        if private and not owner.identified:
+            raise PrivateRequiresIdentity(
+                "visibility 'private' needs a signed-in user: a private entry "
+                "is readable by its owner only, and this credential carries "
+                "no user identity"
+            )
+        if private and "{ingestion_id}" not in eff.osdf_namespace_template:
+            # A name derived from the sequence could be guessed by anyone who
+            # knows the sequence, and would collide with a public twin.
+            raise PrivateUploadsUnavailable(
+                "private uploads are unavailable: osdf_namespace_template has "
+                "no {ingestion_id}"
+            )
 
         # (1) refuse to even mint a write token for an oversize object
         if req.declared_size_bytes > eff.max_upload_size_bytes:
@@ -219,11 +309,16 @@ class IngestionService:
         # (3) reject-unless-stale: a LIVE (active, non-idle) entry for this exact
         # (seq_hash, source, db_version) means "already cached" — tell the job to
         # use it instead of recomputing. A stale/idle entry is replaceable.
+        # Only entries THIS caller may read count: someone else's private
+        # entry must not change the answer (it would confirm the entry exists
+        # and hand out its osdf_uri). The caller's own private entry does
+        # count, public first if both exist.
+        readable, viewer_binds = readable_sql("e", owner)
         live = (
             await self.session.execute(
                 text(
-                    """
-                    select e.osdf_uri
+                    f"""
+                    select e.osdf_uri, e.visibility, e.entry_id::text as entry_id
                     from public.msa_cache_entries e
                     join public.msa_sequences sq on sq.id = e.sequence_id
                     join public.msa_sources s on s.name = e.source
@@ -232,34 +327,40 @@ class IngestionService:
                       and (s.idle_ttl_days is null
                            or e.last_accessed_at
                               > now() - make_interval(days => s.idle_ttl_days))
+                      and {readable}
+                    order by (e.visibility = 'public') desc
                     limit 1
                     """
                 ),
-                {"h": r.seq_hash, "src": req.source, "dv": req.db_version},
+                {"h": r.seq_hash, "src": req.source, "dv": req.db_version,
+                 **viewer_binds},
             )
-        ).scalar_one_or_none()
+        ).one_or_none()
         if live is not None:
             raise AlreadyCached(
                 f"{req.source} a3m for this sequence (db_version="
                 f"{req.db_version}) is already cached",
                 extra={
-                    "osdf_uri": live,
+                    "osdf_uri": live.osdf_uri,
                     "source": req.source,
                     "db_version": req.db_version,
+                    "visibility": live.visibility,
+                    "entry_id": live.entry_id,
                 },
             )
 
+        scope, scope_binds = _inflight_scope(req.visibility, owner)
+        inflight_sql = f"""
+            select i.id, i.osdf_uri from public.msa_ingestions i
+            where i.seq_hash = :h and i.source = :s and i.db_version = :dv
+              and i.status in ('pending','uploaded')
+              and {scope}
+        """
+        inflight_params = {
+            "h": r.seq_hash, "s": req.source, "dv": req.db_version, **scope_binds,
+        }
         existing = (
-            await self.session.execute(
-                text(
-                    """
-                    select id, osdf_uri from public.msa_ingestions
-                    where seq_hash = :h and source = :s and db_version = :dv
-                      and status in ('pending','uploaded')
-                    """
-                ),
-                {"h": r.seq_hash, "s": req.source, "dv": req.db_version},
-            )
+            await self.session.execute(text(inflight_sql), inflight_params)
         ).one_or_none()
 
         if existing is not None:
@@ -325,11 +426,12 @@ class IngestionService:
                                declared_size_bytes, declared_sha256, osdf_uri,
                                namespace,
                                token_ref, token_claim_jti, token_expires_at,
-                               requester, publish_source)
+                               requester, publish_source,
+                               visibility, owner_issuer, owner_sub)
                             values
                               (:id, 'pending', :h, :len, :mt, :src, :dv, :rseq,
                                :sz, :sha, :uri, :ns, :ref, :jti, :exp, :req,
-                               :pub)
+                               :pub, :vis, :oiss, :osub)
                             """
                         ),
                         {
@@ -353,24 +455,19 @@ class IngestionService:
                             "exp": issued.expires_at,
                             "req": requester,
                             "pub": publish_source,
+                            "vis": req.visibility,
+                            "oiss": owner.issuer if owner.identified else None,
+                            "osub": owner.sub if owner.identified else None,
                         },
                     )
             except IntegrityError:
                 # lost a concurrent race for the same (seq_hash, source,
                 # db_version) in-flight: adopt the winner's row + object
-                # (its requester and publish_source stay the winner's).
+                # (its requester, owner and publish_source stay the winner's).
+                # Same scope as above, so a private request can only have
+                # lost to the same owner's own concurrent request.
                 won = (
-                    await self.session.execute(
-                        text(
-                            """
-                            select id, osdf_uri from public.msa_ingestions
-                            where seq_hash = :h and source = :s
-                              and db_version = :dv
-                              and status in ('pending','uploaded')
-                            """
-                        ),
-                        {"h": r.seq_hash, "s": req.source, "dv": req.db_version},
-                    )
+                    await self.session.execute(text(inflight_sql), inflight_params)
                 ).one()
                 ingestion_id = str(won.id)
                 uri = won.osdf_uri
@@ -411,6 +508,7 @@ class IngestionService:
             expires_at=issued.expires_at,
             ttl_seconds=eff.token_ttl_seconds,
             max_upload_size_bytes=eff.max_upload_size_bytes,
+            visibility=req.visibility,
         )
 
     @staticmethod
@@ -487,6 +585,38 @@ class IngestionService:
             overrides.query_name if overrides.query_name is not None else cls.query_name,
         )
 
+    async def _publish_entry(
+        self, row, seq_id: int, *, size: int | None, sha: str | None,
+        n_sequences: int | None, species: str, query_name: str,
+    ) -> int:
+        """Upsert the cache entry for a verified ingestion `row`; returns its
+        id. Visibility and owner are copied from the ingestion. The upsert
+        replaces a stale entry in the SAME scope only: a public publish never
+        touches a private entry and vice versa (one unique index each)."""
+        return (
+            await self.session.execute(
+                text(
+                    _PUBLISH_ENTRY_SQL.format(
+                        target=_ENTRY_CONFLICT_TARGET[row.visibility]
+                    )
+                ),
+                {
+                    "sid": seq_id,
+                    "src": row.source,
+                    "dv": row.db_version,
+                    "uri": row.osdf_uri,
+                    "sz": size,
+                    "sha": sha,
+                    "n": n_sequences,
+                    "species": species,
+                    "qname": query_name,
+                    "vis": row.visibility,
+                    "oiss": row.owner_issuer,
+                    "osub": row.owner_sub,
+                },
+            )
+        ).scalar_one()
+
     async def _simulate_complete(
         self, ingestion_id: str, row, overrides: PublishOverrides | None = None
     ) -> UploadCompleteResponse:
@@ -518,43 +648,11 @@ class IngestionService:
         seq_id = await self.sequences.get_or_create_sequence_id(
             row.requested_sequence, molecule_type=row.molecule_type
         )
-        cache_entry_id = (
-            await self.session.execute(
-                text(
-                    """
-                    insert into public.msa_cache_entries
-                      (sequence_id, source, db_version, osdf_uri,
-                       a3m_size_bytes, a3m_sha256, n_sequences,
-                       species, query_name,
-                       status, last_accessed_at)
-                    values (:sid, :src, :dv, :uri, :sz, :sha, :nseq,
-                            :species, :qname,
-                            'active', now())
-                    on conflict (sequence_id, source, db_version) do update
-                      set osdf_uri = excluded.osdf_uri,
-                          a3m_size_bytes = excluded.a3m_size_bytes,
-                          a3m_sha256 = excluded.a3m_sha256,
-                          n_sequences = excluded.n_sequences,
-                          species = excluded.species,
-                          query_name = excluded.query_name,
-                          status = 'active', stale_since = null,
-                          last_accessed_at = now(), updated_at = now()
-                    returning id
-                    """
-                ),
-                {
-                    "sid": seq_id,
-                    "src": row.source,
-                    "dv": row.db_version,
-                    "uri": row.osdf_uri,
-                    "sz": row.declared_size_bytes,
-                    "sha": row.declared_sha256,
-                    "nseq": n_seq,
-                    "species": species,
-                    "qname": query_name,
-                },
-            )
-        ).scalar_one()
+        cache_entry_id = await self._publish_entry(
+            row, seq_id,
+            size=row.declared_size_bytes, sha=row.declared_sha256,
+            n_sequences=n_seq, species=species, query_name=query_name,
+        )
         await self.session.execute(
             text(
                 """
@@ -578,28 +676,34 @@ class IngestionService:
             ingestion_id=ingestion_id, status="available", osdf_uri=row.osdf_uri
         )
 
-    async def _load_for_complete(self, ingestion_id: str):
+    async def _load_for_complete(
+        self, ingestion_id: str, *, viewer: Viewer | None = None,
+        admin: bool = False,
+    ):
         """The row a completion callback acts on, or the terminal response if
         there is nothing left to do. Shared by accept_upload and complete_upload
         so the 404 / idempotency rules cannot drift between them.
 
         Returns (row, terminal): exactly one is non-None. Callbacks are
         at-least-once, so 'available' / 'rejected' rows answer with their
-        stored verdict and are never re-verified."""
+        stored verdict and are never re-verified.
+
+        `viewer` is the external caller (None = the background verifier or
+        the sweeper, which act on every row). A caller who may not act on the
+        row gets the same 404 as for an id that does not exist."""
         row = (
             await self.session.execute(
                 text(
-                    """
-                    select status, seq_hash, source, db_version, molecule_type,
-                           osdf_uri, declared_sha256, declared_size_bytes,
-                           requested_sequence, reject_reason
-                    from public.msa_ingestions where id = :id
-                    """
+                    f"select {_INGESTION_COLUMNS} "
+                    "from public.msa_ingestions where id = :id"
                 ),
                 {"id": ingestion_id},
             )
         ).one_or_none()
-        if row is None:
+        if row is None or (
+            viewer is not None
+            and not may_act_on_ingestion(row, viewer, admin=admin)
+        ):
             raise IngestionNotFound(f"no ingestion {ingestion_id}")
         if row.status in ("available", "rejected"):
             return None, UploadCompleteResponse(
@@ -620,7 +724,8 @@ class IngestionService:
         )
 
     async def accept_upload(
-        self, ingestion_id: str, requester: str | None = None
+        self, ingestion_id: str, requester: str | None = None,
+        *, viewer: Viewer = NO_VIEWER, admin: bool = False,
     ) -> UploadCompleteResponse:
         """The job callback: record that the object is on the origin and answer
         immediately. Verification (fetch, sha/size/format/seq-hash checks,
@@ -634,8 +739,13 @@ class IngestionService:
 
         Terminal rows short-circuit with their stored verdict — a job that
         re-POSTs after verification finished gets 'available' / 'rejected',
-        which is the only "poll" the API offers."""
-        row, terminal = await self._load_for_complete(ingestion_id)
+        which is the only "poll" the API offers.
+
+        A private ingestion answers its owner (`viewer`) and admins only;
+        anyone else gets ingestion_not_found, as for an unknown id."""
+        row, terminal = await self._load_for_complete(
+            ingestion_id, viewer=viewer, admin=admin
+        )
         if terminal is not None:
             return terminal
 
@@ -743,45 +853,11 @@ class IngestionService:
         seq_id = await self.sequences.get_or_create_sequence_id(
             query_seq, molecule_type=row.molecule_type
         )
-        cache_entry_id = (
-            await self.session.execute(
-                text(
-                    """
-                    insert into public.msa_cache_entries
-                      (sequence_id, source, db_version, osdf_uri,
-                       a3m_size_bytes, a3m_sha256, n_sequences,
-                       species, query_name,
-                       status, last_accessed_at)
-                    values (:sid, :src, :dv, :uri, :sz, :sha, :n,
-                            :species, :qname,
-                            'active', now())
-                    on conflict (sequence_id, source, db_version) do update
-                      set osdf_uri = excluded.osdf_uri,
-                          a3m_size_bytes = excluded.a3m_size_bytes,
-                          a3m_sha256 = excluded.a3m_sha256,
-                          n_sequences = excluded.n_sequences,
-                          species = excluded.species,
-                          query_name = excluded.query_name,
-                          status = 'active',
-                          stale_since = null,
-                          last_accessed_at = now(),
-                          updated_at = now()
-                    returning id
-                    """
-                ),
-                {
-                    "sid": seq_id,
-                    "src": row.source,
-                    "dv": row.db_version,
-                    "uri": row.osdf_uri,
-                    "sz": obj.size,
-                    "sha": observed_sha,
-                    "n": n_seq,
-                    "species": species,
-                    "qname": query_name,
-                },
-            )
-        ).scalar_one()
+        cache_entry_id = await self._publish_entry(
+            row, seq_id,
+            size=obj.size, sha=observed_sha,
+            n_sequences=n_seq, species=species, query_name=query_name,
+        )
 
         await self.session.execute(
             text(
@@ -858,11 +934,12 @@ class IngestionService:
             seq_length = req.seq_length
             requested_sequence = None
 
-        # 3. reject-unless-stale (same rule as the job upload path)
+        # 3. reject-unless-stale (same rule as the job upload path). An admin
+        #    ingest is always public, so only public entries stand in its way.
         live = (
             await self.session.execute(
                 text(
-                    """
+                    f"""
                     select e.osdf_uri
                     from public.msa_cache_entries e
                     join public.msa_sequences sq on sq.id = e.sequence_id
@@ -872,6 +949,7 @@ class IngestionService:
                       and (s.idle_ttl_days is null
                            or e.last_accessed_at
                               > now() - make_interval(days => s.idle_ttl_days))
+                      and {public_sql("e")}
                     limit 1
                     """
                 ),
@@ -939,12 +1017,8 @@ class IngestionService:
         row = (
             await self.session.execute(
                 text(
-                    """
-                    select status, seq_hash, source, db_version, molecule_type,
-                           osdf_uri, declared_sha256, declared_size_bytes,
-                           requested_sequence, reject_reason
-                    from public.msa_ingestions where id = :id
-                    """
+                    f"select {_INGESTION_COLUMNS} "
+                    "from public.msa_ingestions where id = :id"
                 ),
                 {"id": ingestion_id},
             )

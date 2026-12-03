@@ -1,8 +1,14 @@
 """Postgres -> FASTA streaming for the MMseqs target databases.
 
 `msa_sequences` is the authoritative source, restricted to sequences that have
-at least one ACTIVE `msa_cache_entries` row, so every similarity hit resolves
-to metadata the query endpoint can actually serve. Rows are streamed through a
+at least one ACTIVE, PUBLIC `msa_cache_entries` row, so every similarity hit
+resolves to metadata the query endpoint can actually serve.
+
+Public only, in every mode (ephemeral, nightly, delta): the indexes are shared
+between callers and hits are ranked and capped before the entry lookup, so a
+private sequence in an index could displace a public neighbour or show up in
+timing even though the lookup would drop it. A sequence held only privately
+is therefore never a similarity target, for its owner either. Rows are streamed through a
 server-side cursor and appended to the FASTA in chunks; the full table is never
 materialised in memory.
 
@@ -21,14 +27,17 @@ from pathlib import Path
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.services.entry_access import public_sql
+
 log = logging.getLogger("af3cache.similarity.db")
 
-_ACTIVE_PREDICATE = """
+_ACTIVE_PREDICATE = f"""
     s.molecule_type = 'protein'
     and exists (select 1
                   from public.msa_cache_entries e
                  where e.sequence_id = s.id
-                   and e.status = 'active')
+                   and e.status = 'active'
+                   and {public_sql("e")})
 """
 
 # Ephemeral and nightly dumps. No ORDER BY: mmseqs does not care and a 500k-row
@@ -45,8 +54,9 @@ select s.seq_hash, s.sequence
 #   * its id is past the nightly high-water mark;
 #   * it was inserted after the snapshot minus the overlap (bigserial ids are
 #     handed out at INSERT, so a slow transaction can commit a LOW id late);
-#   * an old sequence newly gained an active entry (publish/upsert touches
-#     created_at/updated_at on msa_cache_entries).
+#   * an old sequence newly gained an active public entry (publish/upsert
+#     touches created_at/updated_at on msa_cache_entries, and so does making
+#     a private entry public).
 DELTA_TARGETS_SQL = f"""
 select s.seq_hash, s.sequence
   from public.msa_sequences s
@@ -57,6 +67,7 @@ select s.seq_hash, s.sequence
                      from public.msa_cache_entries e2
                     where e2.sequence_id = s.id
                       and e2.status = 'active'
+                      and {public_sql("e2")}
                       and (e2.created_at > :since or e2.updated_at > :since)))
 """
 

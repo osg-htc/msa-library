@@ -8,6 +8,7 @@ upload finishes for authoritative re-verification.
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -36,6 +37,16 @@ class UploadRequest(BaseModel):
     declared_size_bytes: int = Field(gt=0)
     declared_sha256: str
     requester: str | None = None
+    visibility: Literal["public", "private"] = Field(
+        default="public",
+        description=(
+            "Optional. Omitted or 'public': the published entry is returned "
+            "to every caller, as before. 'private': it is returned only to "
+            "the uploader, identified by the CILogon token on this request "
+            "(its `sub`), never by `requester`. 'private' needs a token: an "
+            "API-key or anonymous caller gets 400 private_requires_identity."
+        ),
+    )
 
     @model_validator(mode="after")
     def _check(self) -> UploadRequest:
@@ -62,6 +73,10 @@ class UploadRequestResponse(BaseModel):
     expires_at: datetime
     ttl_seconds: int
     max_upload_size_bytes: int
+    visibility: Literal["public", "private"] = Field(
+        default="public",
+        description="The visibility the entry will be published with.",
+    )
 
 
 class UploadCompleteRequest(BaseModel):

@@ -119,6 +119,25 @@ class AlreadyCached(AppError):
     code = "already_cached"
 
 
+class PrivateRequiresIdentity(AppError):
+    """`visibility: private` on an upload from a caller with no user identity
+    (API key, admin key, or any caller while token auth is disabled). A
+    private entry is readable by its owner only, so one without an owner
+    could never be read by anyone."""
+
+    status_code = 400
+    code = "private_requires_identity"
+
+
+class PrivateUploadsUnavailable(AppError):
+    """This deployment's object-name template would give a private upload a
+    guessable name (no {ingestion_id}). A deployment fault; nothing the
+    caller can fix."""
+
+    status_code = 503
+    code = "private_uploads_unavailable"
+
+
 class SequenceNotFound(AppError):
     status_code = 404
     code = "sequence_not_found"

@@ -978,6 +978,26 @@ class OptionGrant:
         return None
 
 
+# Any route under the admin prefix: its auth.yaml entry is what "admin" means.
+_ADMIN_PROBE = ("/v1/admin/config", "GET")
+
+
+def is_admin_caller(principal: Principal, config: AuthConfig) -> bool:
+    """Would this caller be admitted to the admin routes? True for the admin
+    key, and for a token whose groups satisfy a non-anonymous tier of the
+    /v1/admin/** entry. There is no separate admin flag: the policy file is
+    the single definition."""
+    if principal.method == ADMIN_KEY:
+        return True
+    if not principal.is_oidc:
+        return False
+    entry = config.entry_for(*_ADMIN_PROBE)
+    if entry is None or entry.public:
+        return False
+    selected = select_tier(entry, principal, frozenset())
+    return selected.tier is not None and not entry.tiers[selected.tier].is_anonymous
+
+
 def verified_upload_identity(
     principal: Principal, config: AuthConfig
 ) -> tuple[str | None, str | None]:

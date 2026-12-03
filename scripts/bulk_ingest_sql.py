@@ -90,7 +90,7 @@ insert into public.msa_cache_entries
 select id, {q(source)}, {q(db_version)},
        {q(osdf_uri)}, {size_bytes}, {q(file_sha256)}, null, 'active', now()
 from seq_row
-on conflict (sequence_id, source, db_version) do update set
+on conflict (sequence_id, source, db_version) where visibility = 'public' do update set
   osdf_uri = excluded.osdf_uri,
   a3m_size_bytes = excluded.a3m_size_bytes,
   a3m_sha256 = excluded.a3m_sha256,

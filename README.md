@@ -98,9 +98,21 @@ OSPool job ──HTTP──> FastAPI (this repo) ──> PostgreSQL
   from the in-memory inbound token cache (see "Access control").
 - `GET /healthz` — DB ping, no auth. `GET /v1/stats` is public too.
 
+### Visibility
+
+An entry is `public` (default) or `private`. `POST /v1/uploads/request` takes
+an optional `visibility`; omitted means public, so existing clients are
+unaffected. A private entry is returned only to its owner, the CILogon
+identity (`sub`) that requested the upload; every other caller gets the
+answer they would get if it did not exist, on exact queries, similarity
+search and `/v1/stats`. Query hits carry `visibility` and an opaque
+`entry_id`. Details, decisions and the 0019 deploy/rollback steps:
+`deploy/jetstream2/docs/private-entries.md`.
+
 ### Retention & identity
 
-A cached entry is identified by `(sequence, source, db_version)` — the job
+A cached entry is identified by `(sequence, source, db_version)`, plus the
+owner for a private entry — the job
 declares the reference-DB bundle version it used; two db_versions of the same
 seq+source coexist and `db_version` is returned in every hit (the job picks).
 Retention is **access-based**: an entry not *queried* within its source's

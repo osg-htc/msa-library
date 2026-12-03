@@ -82,6 +82,19 @@ class MsaCacheEntry(Base):
     query_name: Mapped[str] = mapped_column(
         Text, nullable=False, default="Unclassified", server_default="Unclassified"
     )
+    # 0019: 'public' (everyone) or 'private' (owner only). Who may read an
+    # entry is decided in app/services/entry_access.py, nowhere else.
+    visibility: Mapped[str] = mapped_column(
+        Text, nullable=False, default="public", server_default="public"
+    )
+    # CILogon (issuer, sub) of the uploader; NULL for key/admin/bulk ingests.
+    owner_issuer: Mapped[str | None] = mapped_column(Text)
+    owner_sub: Mapped[str | None] = mapped_column(Text)
+    # Opaque id exposed by the API; the bigserial `id` never is.
+    entry_id: Mapped[str] = mapped_column(
+        UUID(as_uuid=False), nullable=False, unique=True,
+        server_default=func.gen_random_uuid(),
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
@@ -165,6 +178,13 @@ class MsaIngestion(Base):
     # trigger applies it only if that source exists and is enabled. NULL =
     # publish under the requested (community) source. No FK on purpose.
     publish_source: Mapped[str | None] = mapped_column(Text)
+    # 0019: requested visibility, and the uploader's verified CILogon
+    # (issuer, sub). Owner is NULL for key callers and admin ingests.
+    visibility: Mapped[str] = mapped_column(
+        Text, nullable=False, default="public", server_default="public"
+    )
+    owner_issuer: Mapped[str | None] = mapped_column(Text)
+    owner_sub: Mapped[str | None] = mapped_column(Text)
     reject_reason: Mapped[str | None] = mapped_column(Text)
     cache_entry_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("msa_cache_entries.id", ondelete="SET NULL")

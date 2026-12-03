@@ -26,7 +26,7 @@ from fastapi import APIRouter, Depends, Request
 from sqlalchemy import text
 
 from app.api.routes_query import _QUERY_METRIC_BUMP_SQL, note_query
-from app.auth.access import AccessNotice, OptionGrant, option_gate
+from app.auth.access import AccessNotice, CurrentPrincipal, OptionGrant, option_gate
 from app.auth.device_route import PolicyRoute
 from app.core.metrics import QUERY_INFLIGHT, record_query
 from app.schemas.query_v2 import (
@@ -37,6 +37,7 @@ from app.schemas.query_v2 import (
     SimilarityStats,
 )
 from app.services.deps import get_sequence_service, get_similarity_service
+from app.services.entry_access import Viewer
 from app.services.sequence_service import LookupRow, SequenceService
 from app.services.similarity import SimilarityServiceBase
 
@@ -61,6 +62,8 @@ def _hit_from_row(r: LookupRow, similarity: SimilarityStats | None = None) -> Qu
         a3m_sha256=r.a3m_sha256,
         n_sequences=r.n_sequences,
         seq_length=r.seq_length,
+        visibility=r.visibility,
+        entry_id=r.entry_id,
         similarity=similarity,
     )
 
@@ -70,10 +73,18 @@ async def query_v2(
     req: QueryRequestV2,
     request: Request,
     notice: AccessNotice,
+    principal: CurrentPrincipal,
     svc: SequenceService = Depends(get_sequence_service),
     similarity: SimilarityServiceBase = Depends(get_similarity_service),
     similarity_access: OptionGrant = Depends(_similarity_gate),
 ) -> QueryResponseV2:
+    """/v1/query plus the opt-in similarity search.
+
+    Every hit carries `visibility` and `entry_id`. Private entries are
+    returned to their owner only, and only as exact matches: the similarity
+    indexes hold sequences that have a public entry, so a private sequence is
+    never a neighbour hit for anyone (its owner included)."""
+    viewer = Viewer.from_principal(principal)
     if req.similarity_search:
         # Before any work, and regardless of whether the exact lookup will
         # hit: "may this caller use the option" must not depend on the data.
@@ -89,7 +100,7 @@ async def query_v2(
         else:
             order = list(dict.fromkeys(req.seq_hashes or []))
 
-        rows = await svc.lookup(order, req.sources)
+        rows = await svc.lookup(order, req.sources, viewer=viewer)
 
         grouped: dict[str, list[QueryHitV2]] = {h: [] for h in order}
         for r in rows:
@@ -126,7 +137,9 @@ async def query_v2(
             if sim_hits:
                 # Same metadata path as exact hits: active/enabled/idle/source
                 # filters and the access bump all apply to the neighbours.
-                neighbour_rows = await svc.lookup([s.seq_hash for s in sim_hits], req.sources)
+                neighbour_rows = await svc.lookup(
+                    [s.seq_hash for s in sim_hits], req.sources, viewer=viewer
+                )
                 by_hash: dict[str, list[LookupRow]] = defaultdict(list)
                 for r in neighbour_rows:
                     by_hash[r.seq_hash].append(r)

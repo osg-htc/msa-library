@@ -8,6 +8,23 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 
+class Enrollment(BaseModel):
+    """Where a caller who may not upload goes to change that."""
+
+    url: str
+    message: str
+
+
+class ContributionCounts(BaseModel):
+    """The caller's uploads by status (what /v1/user/contributions lists)."""
+
+    total: int
+    pending: int = Field(description="Token issued, completion not yet reported.")
+    uploaded: int = Field(description="Completion reported, being verified.")
+    available: int = Field(description="Verified and published.")
+    rejected: int
+
+
 class UserResponse(BaseModel):
     """Who the Library takes the caller to be, from the CILogon token on the
     request and the access policy (auth.yaml)."""
@@ -40,6 +57,23 @@ class UserResponse(BaseModel):
     is_admin: bool = Field(
         description="Whether the admin routes would admit this caller."
     )
+    can_use_similarity_search: bool = Field(
+        description=(
+            "Whether the policy lets this caller set `similarity_search` on "
+            "POST /v2/query (the route's tiers and the option's own). About "
+            "the caller only: a deployment with similarity search switched "
+            "off still answers 409 similarity_disabled."
+        )
+    )
+    enrollment: Enrollment | None = Field(
+        description=(
+            "Present only when `can_upload` is false: the enrollment flow the "
+            "policy points this caller at, the same one a 403 from the "
+            "upload route carries. Null when the caller can upload, or the "
+            "policy names no flow."
+        )
+    )
+    contributions: ContributionCounts
 
 
 class Contribution(BaseModel):

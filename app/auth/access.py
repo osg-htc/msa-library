@@ -1015,6 +1015,36 @@ def may_upload(principal: Principal, config: AuthConfig) -> bool:
     return would_admit(principal, config, *_UPLOAD_PROBE)
 
 
+def upload_enrollment(principal: Principal, config: AuthConfig) -> dict[str, str] | None:
+    """The enrollment flow (`{url, message}`) a refused upload would point
+    this caller at: the `enrollment` a 403 from POST /v1/uploads/request
+    carries, chosen by that route's `on_forbidden` rules from the caller's
+    groups. None when the policy names no flow."""
+    path, method = _UPLOAD_PROBE
+    entry = config.entry_for(path, method)
+    if entry is None or entry.public:
+        return None
+    flow = config.forbidden_enrollment(entry, principal.groups, path)
+    return flow.as_dict() if flow is not None else None
+
+
+def may_use_option(
+    principal: Principal, config: AuthConfig, path: str, method: str, option: str
+) -> bool:
+    """Would the policy let this token caller use the request option `option`
+    on the route at `path`? The route must admit the caller, and so must the
+    option's own tiers when the policy gives it any (no `options:` block
+    means the option is open to everyone the route admits). Same tier
+    selection as OptionGrant.authorize."""
+    if not would_admit(principal, config, path, method):
+        return False
+    entry = config.entry_for(path, method)
+    block = entry.options.get(option) if entry is not None else None
+    if block is None:
+        return True
+    return select_tier(block, principal, frozenset()).tier is not None
+
+
 def verified_upload_identity(
     principal: Principal, config: AuthConfig
 ) -> tuple[str | None, str | None]:

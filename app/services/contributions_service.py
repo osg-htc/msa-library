@@ -25,7 +25,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import InvalidCursor
-from app.schemas.user import Contribution, ContributionsResponse
+from app.schemas.user import Contribution, ContributionCounts, ContributionsResponse
 from app.services.entry_access import Viewer, owner_sql
 
 DEFAULT_LIMIT = 50
@@ -87,3 +87,26 @@ async def list_contributions(
         else None
     )
     return ContributionsResponse(items=items, next_cursor=next_cursor)
+
+
+async def count_contributions(session: AsyncSession, viewer: Viewer) -> ContributionCounts:
+    """The caller's uploads by status: the same rows list_contributions
+    pages through."""
+    owned, params = owner_sql("i", viewer)
+    rows = (
+        await session.execute(
+            text(
+                f"select i.status::text as status, count(*) as n "
+                f"from public.msa_ingestions i where {owned} group by 1"
+            ),
+            params,
+        )
+    ).all()
+    by_status = {r.status: int(r.n) for r in rows}
+    return ContributionCounts(
+        total=sum(by_status.values()),
+        pending=by_status.get("pending", 0),
+        uploaded=by_status.get("uploaded", 0),
+        available=by_status.get("available", 0),
+        rejected=by_status.get("rejected", 0),
+    )

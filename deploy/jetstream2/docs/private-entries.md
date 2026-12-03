@@ -119,7 +119,10 @@ about its holder:
   "credential": "bearer",
   "groups": ["users"],
   "can_upload": true,
-  "is_admin": false
+  "is_admin": false,
+  "can_use_similarity_search": true,
+  "enrollment": null,
+  "contributions": {"total": 4, "pending": 1, "uploaded": 0, "available": 2, "rejected": 1}
 }
 ```
 
@@ -133,6 +136,18 @@ about its holder:
   `POST /v1/uploads/request` and of the admin routes for this caller. They
   are what those routes would decide, so a client that reads them cannot
   disagree with the Library about who is an active member.
+
+- `can_use_similarity_search` is the same kind of decision for the
+  `similarity_search` option of `POST /v2/query`: the route's tiers and, if
+  the policy has an `options: similarity_search` block, that block's tiers.
+  It does not say whether the deployment has similarity search switched on
+  (`409 similarity_disabled` if not).
+- `enrollment` is `{url, message}` when `can_upload` is false, otherwise
+  null: the flow the upload route's `on_forbidden` rules pick for this
+  caller's groups, identical to the `enrollment` in that route's 403. An
+  inactive member and someone who never enrolled get different flows.
+- `contributions` counts the caller's own uploads by status, the same rows
+  `GET /v1/user/contributions` lists.
 
 The policy has no named tiers: a tier is a list of groups on one route. So
 "the caller's tier" is reported as `groups` plus the two decisions above

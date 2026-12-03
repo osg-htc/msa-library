@@ -18,6 +18,8 @@ from app.auth.access import (
     get_auth_runtime,
     is_admin_caller,
     may_upload,
+    may_use_option,
+    upload_enrollment,
 )
 from app.auth.device_route import PolicyRoute
 from app.core.errors import Unauthenticated
@@ -26,6 +28,7 @@ from app.schemas.user import ContributionsResponse, UserResponse
 from app.services.contributions_service import (
     DEFAULT_LIMIT,
     MAX_LIMIT,
+    count_contributions,
     list_contributions,
 )
 from app.services.entry_access import Viewer
@@ -58,24 +61,36 @@ async def whoami(
     principal: CurrentPrincipal,
     viewer: Viewer = Depends(require_viewer),
     auth: AuthRuntime = Depends(get_auth_runtime),
+    session: AsyncSession = Depends(get_session),
 ) -> UserResponse:
     """The caller's identity and what the access policy grants them.
 
-    `can_upload` and `is_admin` are computed by running the policy of the
-    upload and admin routes for this caller, so they are what those routes
-    would decide, not a separate reading of group membership. A client
+    `can_upload`, `is_admin` and `can_use_similarity_search` are computed by
+    running the policy of the upload route, the admin routes and the
+    `/v2/query` similarity option for this caller, so they are what those
+    routes would decide, not a separate reading of group membership. A client
     should use them instead of interpreting COmanage groups itself.
+
+    When `can_upload` is false, `enrollment` is the flow the policy points
+    this caller at (the one a 403 from the upload route carries).
+    `contributions` counts the caller's own uploads by status.
 
     Any valid CILogon token is answered, including one whose holder is not
     (or no longer) an active member: that caller gets `can_upload: false`."""
+    can_upload = may_upload(principal, auth.config)
     return UserResponse(
         sub=viewer.sub or "",
         issuer=viewer.issuer or "",
         requester=principal.requester,
         credential=principal.method,
         groups=sorted(principal.groups),
-        can_upload=may_upload(principal, auth.config),
+        can_upload=can_upload,
         is_admin=is_admin_caller(principal, auth.config),
+        can_use_similarity_search=may_use_option(
+            principal, auth.config, "/v2/query", "POST", "similarity_search"
+        ),
+        enrollment=None if can_upload else upload_enrollment(principal, auth.config),
+        contributions=await count_contributions(session, viewer),
     )
 
 

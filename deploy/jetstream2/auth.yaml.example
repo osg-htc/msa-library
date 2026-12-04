@@ -184,10 +184,11 @@ routes:
         credentials: [bearer, device, admin_key] # keep admin_key until cron has a token credential
         stale_claims: deny
 
-  # POST /v1/device/{user_code}/reject: the portal's device page cancels a
-  # waiting device login. Token-less by design (the person has not signed in
-  # yet) and able to do nothing but cancel; rate-limited per client address
-  # in the handler (device_flow.rejects_per_minute_per_ip), in every mode.
+  # For the portal's device page: GET /v1/device/{user_code} reads the state
+  # of a device login, POST /v1/device/{user_code}/reject cancels a waiting
+  # one. Token-less by design (the person has not signed in yet); neither can
+  # approve anything. Rate-limited per client address in the handlers
+  # (device_flow.*_per_minute_per_ip), in every mode.
   - match: {path: "/v1/device/**"}
     public: true
     optional: true
@@ -225,3 +226,7 @@ device_flow:
   # portal_base_url: "https://portal.example.org"
   # Calls to POST /v1/device/{user_code}/reject allowed per client address.
   rejects_per_minute_per_ip: 30
+  # Calls to GET /v1/device/{user_code} allowed per client address, and how
+  # long a finished login keeps its final state there before it is "unknown".
+  status_checks_per_minute_per_ip: 60
+  status_retention_seconds: 3600

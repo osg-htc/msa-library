@@ -415,6 +415,12 @@ class DeviceFlowConfig(BaseModel):
     portal_base_url: str | None = None
     # POST /v1/device/{user_code}/reject calls allowed per client address.
     rejects_per_minute_per_ip: int = Field(default=30, gt=0)
+    # GET /v1/device/{user_code} calls allowed per client address. It answers
+    # whether a code exists, so this is what bounds guessing.
+    status_checks_per_minute_per_ip: int = Field(default=60, gt=0)
+    # How long a finished login is remembered, so that endpoint can answer
+    # approved / denied / expired instead of unknown.
+    status_retention_seconds: float = Field(default=3600, gt=0)
 
     @field_validator("verification_url_template")
     @classmethod

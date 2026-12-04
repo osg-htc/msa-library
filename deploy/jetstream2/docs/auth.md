@@ -498,6 +498,8 @@ source".
 | `starts_per_minute_per_ip` | `5` | > 0. New logins per client IP per minute. |
 | `portal_base_url` | unset | `http(s)://` base URL of the web portal, no query or fragment (a trailing `/` is dropped). When set, the login link people are told to open is `<portal_base_url>/device?code=<user_code>` and the link from `verification_url_template` (or the route's `device_login_url`) is shown second, as a fallback. Unset: only that link is shown. |
 | `rejects_per_minute_per_ip` | `30` | > 0. Calls to `POST /v1/device/{user_code}/reject` per client IP per minute. |
+| `status_checks_per_minute_per_ip` | `60` | > 0. Calls to `GET /v1/device/{user_code}` per client IP per minute. |
+| `status_retention_seconds` | `3600` | > 0. How long a finished device login keeps its final state for that endpoint before it reads as `unknown`. |
 
 ### Route options
 
@@ -974,6 +976,28 @@ What to know about the stream:
   nothing more. Nothing is sent to the identity provider: the code stays
   approvable there until it expires, but with nobody polling, no token is
   ever fetched for it.
+- **The state of a login can be read.** `GET /v1/device/{user_code}` (no
+  credential) always answers `200` with `{"status": ...}` and nothing else
+  about the request, so the portal can refuse a code that can no longer be
+  approved:
+
+  | `status` | Meaning |
+  |---|---|
+  | `pending` | a client is waiting for the person to approve |
+  | `approved` | already approved |
+  | `denied` | denied at the identity provider, rejected through the reject endpoint, or approved but the login could not be completed |
+  | `expired` | can no longer be approved: the code's lifetime ran out, the Library stopped waiting (`max_wait_seconds`), or the waiting client went away |
+  | `unknown` | the Library has no record of the code |
+
+  The code is matched case-insensitively. A finished login keeps its state
+  for `status_retention_seconds` (an hour by default), then reads as
+  `unknown`. States live in the api process's memory: a restart makes every
+  code `unknown`, and at most 10,000 finished logins are remembered. Unlike
+  the reject endpoint this one does say whether a code exists, so it is
+  limited per client address (`status_checks_per_minute_per_ip`, then `429`)
+  in every auth mode. If the portal's server makes these calls, "client
+  address" is the portal's address, shared by all its visitors; the same is
+  true of the reject limit.
 - The login is for that one request. No session is kept and no token is
   returned to the caller, so each request without a credential needs its own
   login.

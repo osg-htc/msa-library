@@ -101,6 +101,9 @@ OSPool job ──HTTP──> FastAPI (this repo) ──> PostgreSQL
   `species`, `source`, `visibility`, `classified`. Same access as
   `/v1/query`; a signed-in caller also sees their own private entries.
   See `deploy/jetstream2/docs/private-entries.md`, "Browsing".
+- `GET /v1/device/{user_code}` — state of a device login for the portal's
+  device page: `{"status": "pending|approved|denied|expired|unknown"}`. No
+  token, rate-limited per address, finished logins remembered for an hour.
 - `POST /v1/device/{user_code}/reject` — the portal's device page cancels a
   device login that is waiting for approval. No token, always 204, can only
   cancel, rate-limited per address. With `device_flow.portal_base_url` set,

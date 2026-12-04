@@ -172,8 +172,9 @@ async def _start(
         portal_url = runtime.config.portal_device_url(grant.user_code)
         links = _Links(url=portal_url or idp_url, fallback=idp_url if portal_url else None)
         # From here the waiting login can be cancelled by its user code
-        # (POST /v1/device/{user_code}/reject); the stream's `finally`
-        # unregisters it.
+        # (POST /v1/device/{user_code}/reject) and its state read
+        # (GET /v1/device/{user_code}); the stream's `finally` records how
+        # it ended.
         rejected = runtime.device.register(grant.user_code)
     except BaseException:
         runtime.device.remove(ip)
@@ -393,7 +394,7 @@ async def _stream(
         else:
             yield _event(body) if body is not None else b""
     finally:
-        runtime.device.unregister(grant.user_code, rejected)
+        runtime.device.finish(grant.user_code, rejected, outcome, runtime.monotonic())
         runtime.device.remove(ip)
         record_device_flow_pending(-1)
         record_device_flow(outcome)

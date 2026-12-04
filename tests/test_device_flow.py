@@ -713,3 +713,169 @@ async def test_reject_needs_no_credential_and_is_limited_in_every_mode(client):
     ip = "198.51.100.77"
     statuses = [(await _reject("ABC-DEF-001", client_ip=ip)).status for _ in range(31)]
     assert statuses == [204] * 30 + [429]
+
+
+# --- GET /v1/device/{user_code}: the state of a device login ---------------------------
+
+
+async def _status(code: str, *, client_ip: str = "198.51.100.20"):
+    r = await asgi_request(app, "GET", f"/v1/device/{code}", client=(client_ip, 40000))
+    return r.status, (json.loads(r.body) if r.body else None)
+
+
+def _status_during_sleep(runtime, fake_cilogon, *, on_sleep: int = 1, code=lambda c: c):
+    """Ask for the status from inside the Nth wait between polls."""
+    inner = runtime.sleep
+    seen: dict = {"sleeps": 0, "answer": None}
+
+    async def sleep(seconds: float) -> None:
+        seen["sleeps"] += 1
+        if seen["sleeps"] == on_sleep:
+            seen["answer"] = await _status(code(fake_cilogon.last_user_code))
+        await inner(seconds)
+
+    runtime.sleep = sleep
+    return seen
+
+
+async def test_status_is_pending_while_waiting_then_approved(client, install_auth, fake_cilogon):
+    runtime = install_auth()
+    fake_cilogon.pending_polls = 2
+    seen = _status_during_sleep(runtime, fake_cilogon)
+    r = await asgi_request(app, "POST", "/v2/query", json=Q, headers=NDJSON)
+    assert json.loads(r.lines[-1])["event"] == "result"
+    code = fake_cilogon.last_user_code
+    assert seen["answer"] == (200, {"status": "pending"})
+    assert await _status(code) == (200, {"status": "approved"})
+    # case-insensitive, like the reject endpoint
+    assert await _status(code.lower()) == (200, {"status": "approved"})
+    assert await _status(f" {code.swapcase()} ") == (200, {"status": "approved"})
+
+
+async def test_status_of_each_way_a_login_can_end(client, install_auth, fake_cilogon):
+    # denied at the identity provider
+    install_auth()
+    fake_cilogon.device_outcome = "deny"
+    await asgi_request(app, "POST", "/v2/query", json=Q, headers=NDJSON)
+    assert await _status(fake_cilogon.last_user_code) == (200, {"status": "denied"})
+
+    # the code's lifetime ran out
+    install_auth()
+    fake_cilogon.device_outcome = "expire"
+    await asgi_request(app, "POST", "/v2/query", json=Q, headers=NDJSON)
+    assert await _status(fake_cilogon.last_user_code) == (200, {"status": "expired"})
+
+    # never approved: the Library stopped waiting, so it cannot be approved any more
+    runtime = _pending_forever(install_auth, fake_cilogon, max_wait_seconds=15)
+    await asgi_request(app, "POST", "/v2/query", json=Q, headers=NDJSON)
+    assert await _status(fake_cilogon.last_user_code) == (200, {"status": "expired"})
+    assert runtime.device._rejections == {}
+
+    # rejected through the portal
+    runtime = _pending_forever(install_auth, fake_cilogon)
+    _reject_during_sleep(runtime, fake_cilogon, on_sleep=1)
+    await asgi_request(app, "POST", "/v2/query", json=Q, headers=NDJSON)
+    assert await _status(fake_cilogon.last_user_code) == (200, {"status": "denied"})
+
+
+async def test_status_is_denied_as_soon_as_it_is_rejected(client, install_auth, fake_cilogon):
+    """Between the reject call and the waiting connection winding up."""
+    runtime = _pending_forever(install_auth, fake_cilogon)
+    inner = runtime.sleep
+    answers = []
+
+    async def sleep(seconds: float) -> None:
+        code = fake_cilogon.last_user_code
+        answers.append((await _status(code))[1]["status"])
+        # Reject and look again without yielding: the rejection cancels this
+        # very wait, so an awaited call here would never get to run.
+        assert runtime.device.reject(code.lower()) is True
+        answers.append(runtime.device.status(code, runtime.monotonic(), 3600))
+        await inner(seconds)
+
+    runtime.sleep = sleep
+    r = await asgi_request(app, "POST", "/v2/query", json=Q, headers=NDJSON)
+    assert answers == ["pending", "denied"]
+    await _failed(r, 401, "login_rejected")
+    assert await _status(fake_cilogon.last_user_code) == (200, {"status": "denied"})
+
+
+async def test_status_unknown_and_nothing_else_in_the_body(client, install_auth, fake_cilogon):
+    install_auth()
+    for code in ("ABC-DEF-999", "x", "%20", "a" * 300):
+        assert await _status(code) == (200, {"status": "unknown"})
+    await asgi_request(app, "POST", "/v2/query", json=Q, headers=NDJSON)
+    r = await asgi_request(app, "GET", f"/v1/device/{fake_cilogon.last_user_code}")
+    assert json.loads(r.body) == {"status": "approved"}  # no client, user or times
+    for secret in (*fake_cilogon.device_codes, *fake_cilogon.issued_device_tokens, "203.0.113"):
+        assert secret not in r.text
+
+
+async def test_finished_logins_are_remembered_for_about_an_hour(
+    client, install_auth, fake_cilogon, clock
+):
+    install_auth()
+    await asgi_request(app, "POST", "/v2/query", json=Q, headers=NDJSON)
+    first = fake_cilogon.last_user_code
+    clock.advance(1800)
+    fake_cilogon.device_outcome = "deny"
+    await asgi_request(app, "POST", "/v2/query", json=Q, headers=NDJSON)
+    second = fake_cilogon.last_user_code
+
+    clock.advance(1790)  # first: just under an hour old
+    assert (await _status(first))[1] == {"status": "approved"}
+    clock.advance(20)  # first: just over; second: half an hour
+    assert (await _status(first))[1] == {"status": "unknown"}
+    assert (await _status(second))[1] == {"status": "denied"}
+    clock.advance(1800)
+    assert (await _status(second))[1] == {"status": "unknown"}
+
+
+async def test_status_retention_is_configurable_and_bounded(client, install_auth, fake_cilogon,
+                                                             clock):
+    doc = base_auth_doc()
+    doc["device_flow"]["status_retention_seconds"] = 60
+    runtime = install_auth(doc)
+    await asgi_request(app, "POST", "/v2/query", json=Q, headers=NDJSON)
+    code = fake_cilogon.last_user_code
+    clock.advance(61)
+    assert (await _status(code))[1] == {"status": "unknown"}
+    # the memory of finished logins cannot grow without limit
+    state = runtime.device
+    for n in range(state._MAX_FINISHED + 5):
+        event = state.register(f"bulk-{n}")
+        state.finish(f"bulk-{n}", event, "approved", clock())
+    assert len(state._finished) == state._MAX_FINISHED
+    assert state.status("bulk-0", clock(), 3600) == "unknown"
+    assert state.status(f"BULK-{state._MAX_FINISHED + 4}", clock(), 3600) == "approved"
+
+
+async def test_a_reused_code_starts_again_as_pending(install_auth, clock):
+    state = install_auth().device
+    done = state.register("ABC-DEF-123")
+    state.finish("ABC-DEF-123", done, "denied", clock())
+    assert state.status("abc-def-123", clock(), 3600) == "denied"
+    again = state.register("abc-def-123")
+    assert state.status("ABC-DEF-123", clock(), 3600) == "pending"
+    # a stale connection's finish does not clobber the new login
+    state.finish("ABC-DEF-123", done, "approved", clock())
+    assert state.status("ABC-DEF-123", clock(), 3600) == "pending"
+    state.finish("ABC-DEF-123", again, "disconnected", clock())
+    assert state.status("ABC-DEF-123", clock(), 3600) == "expired"
+
+
+async def test_status_is_rate_limited_per_address_in_every_mode(client, install_auth):
+    # default harness policy first (`enabled: false`), then enforcing
+    for ip, setup in (("198.51.100.40", None), ("198.51.100.41", install_auth)):
+        if setup:
+            setup()
+        statuses = [(await _status("ABC-DEF-001", client_ip=ip))[0] for _ in range(61)]
+        assert statuses == [200] * 60 + [429]
+        r = await asgi_request(app, "GET", "/v1/device/ABC-DEF-001", client=(ip, 40000))
+        assert r.status == 429 and r.headers["retry-after"] == "60"
+        assert json.loads(r.body)["error"]["code"] == "rate_limited"
+        assert (await _status("ABC-DEF-001", client_ip="198.51.100.99"))[0] == 200
+    # its own bucket: the reject limit is separate
+    assert (await _reject("ABC-DEF-001", client_ip="198.51.100.41")).status == 204
+    bound = app.state.auth.bound[("/v1/device/{user_code}", "GET")]
+    assert bound.public and bound.match.path == "/v1/device/**"

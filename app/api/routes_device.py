@@ -1,7 +1,14 @@
-"""Device-login companion endpoint for the web portal.
+"""Device-login companion endpoints for the web portal.
 
+GET  /v1/device/{user_code}        -> state of a device login (pending,
+                                      approved, denied, expired, unknown)
 POST /v1/device/{user_code}/reject -> cancel a device login that is waiting
                                       for approval
+
+Both are token-less (the visitor has not signed in yet) and rate-limited per
+client address in the handler. The status endpoint tells its caller whether a
+code exists and how it stands, and nothing else; the reject endpoint below
+tells its caller nothing at all.
 
 A token-less request to a route that offers a device login is held open while
 the Library waits for the person to approve a user code (app/auth/
@@ -26,8 +33,10 @@ and no more than that; the person simply runs their request again.
 from __future__ import annotations
 
 import logging
+from typing import Literal
 
 from fastapi import APIRouter, Depends, Request, Response
+from pydantic import BaseModel, Field
 
 from app.auth.access import AuthRuntime, get_auth_runtime
 from app.auth.limits import ip_key
@@ -97,3 +106,63 @@ async def reject_device_login(
         log.info("device login rejected from the approval page (ip=%s)", ip)
         note(request, device="reject")
     return Response(status_code=204)
+
+
+class DeviceStatus(BaseModel):
+    status: Literal["pending", "approved", "denied", "expired", "unknown"] = Field(
+        description=(
+            "`pending`: waiting for the person to approve. `approved`: "
+            "already approved. `denied`: rejected, at the identity provider "
+            "or through POST /v1/device/{user_code}/reject. `expired`: the "
+            "code can no longer be approved (its lifetime ran out, or the "
+            "client that was waiting on it has gone). `unknown`: the Library "
+            "has no record of this code."
+        )
+    )
+
+
+@router.get(
+    "/{user_code}",
+    response_model=DeviceStatus,
+    summary="State of a device login the Library started",
+    responses={
+        429: {
+            "description": (
+                "`rate_limited`: too many status checks from this client "
+                "address (`device_flow.status_checks_per_minute_per_ip`, "
+                "default 60 per minute). Decided before the code is looked at."
+            )
+        },
+    },
+)
+async def device_login_status(
+    user_code: str,
+    request: Request,
+    runtime: AuthRuntime = Depends(get_auth_runtime),
+) -> DeviceStatus:
+    """Where a device login stands, so the portal's device page can refuse a
+    code that can no longer be approved. Takes no token: the visitor has not
+    signed in yet. The code is matched case-insensitively.
+
+    Always 200 with `{"status": ...}` and nothing else about the request: no
+    client, no user, no times. A finished login keeps its final state for
+    about an hour (`device_flow.status_retention_seconds`) and is `unknown`
+    after that, as is a code the Library never issued. States are kept in
+    memory, so a restart of the service also makes every code `unknown`.
+
+    Unlike the reject endpoint, this one does answer whether a code exists.
+    That is why it is rate-limited per client address, in every auth mode."""
+    ip = ip_key(request.client.host if request.client else None)
+    cfg = runtime.config.device_flow
+    if not runtime.device_status_checks.check(ip, cfg.status_checks_per_minute_per_ip).allowed:
+        note(request, result="rate_limited", reason="device_status")
+        raise RateLimited(
+            "Too many requests from this address; retry in a minute.",
+            extra={"retry_after": 60},
+            headers={"Retry-After": "60"},
+        )
+    return DeviceStatus(
+        status=runtime.device.status(
+            user_code, runtime.monotonic(), cfg.status_retention_seconds
+        )
+    )

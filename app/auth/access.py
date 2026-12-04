@@ -128,6 +128,14 @@ class DeviceFlowRequired(Exception):
         self.route_path = route_path
 
 
+# What GET /v1/device/{user_code} can say about a device login.
+DEVICE_PENDING = "pending"
+DEVICE_APPROVED = "approved"
+DEVICE_DENIED = "denied"
+DEVICE_EXPIRED = "expired"
+DEVICE_UNKNOWN = "unknown"
+
+
 def normalize_user_code(code: str) -> str:
     """A device user code as the registry keys it: surrounding whitespace
     dropped, case folded. Codes are shown to people and typed back, so
@@ -145,18 +153,60 @@ class DeviceFlowState:
     # normalised user code -> set once the login has been rejected. An entry
     # exists exactly while a request is waiting on that code.
     _rejections: dict[str, asyncio.Event] = field(default_factory=dict, repr=False)
+    # normalised user code -> (state, monotonic time it finished), for logins
+    # that are over. Kept for a while so GET /v1/device/{user_code} can say
+    # how a code ended instead of "unknown"; oldest first.
+    _finished: dict[str, tuple[str, float]] = field(default_factory=dict, repr=False)
+
+    # How a finished login is reported. `outcome` is what the held connection
+    # recorded (device_route._stream). A code nobody is waiting on any more
+    # cannot usefully be approved, so a timeout and a vanished client are
+    # reported like a lapsed code.
+    _STATE_OF_OUTCOME = {
+        "approved": DEVICE_APPROVED,
+        "denied": DEVICE_DENIED,
+        "rejected": DEVICE_DENIED,
+        "expired": DEVICE_EXPIRED,
+        "timeout": DEVICE_EXPIRED,
+        "disconnected": DEVICE_EXPIRED,
+    }
+    _MAX_FINISHED = 10_000
 
     def register(self, user_code: str) -> asyncio.Event:
         """Start tracking a waiting login. Returns the event its wait loop
         watches; `reject()` sets it."""
+        key = normalize_user_code(user_code)
         event = asyncio.Event()
-        self._rejections[normalize_user_code(user_code)] = event
+        self._rejections[key] = event
+        self._finished.pop(key, None)
         return event
 
-    def unregister(self, user_code: str, event: asyncio.Event) -> None:
+    def finish(self, user_code: str, event: asyncio.Event, outcome: str, now: float) -> None:
+        """The login is over: stop tracking it as waiting and remember how it
+        ended. `now` is the runtime's monotonic clock."""
         key = normalize_user_code(user_code)
-        if self._rejections.get(key) is event:
-            del self._rejections[key]
+        if self._rejections.get(key) is not event:
+            return
+        del self._rejections[key]
+        self._finished[key] = (self._STATE_OF_OUTCOME.get(outcome, DEVICE_DENIED), now)
+        while len(self._finished) > self._MAX_FINISHED:
+            del self._finished[next(iter(self._finished))]
+
+    def status(self, user_code: str, now: float, retention: float) -> str:
+        """pending | approved | denied | expired | unknown, and nothing else:
+        no client, no user, no times."""
+        key = normalize_user_code(user_code)
+        event = self._rejections.get(key)
+        if event is not None:
+            # Rejected, but its connection has not wound up yet: already denied.
+            return DEVICE_DENIED if event.is_set() else DEVICE_PENDING
+        # Entries are in finishing order, so the expired ones are at the front.
+        for old in list(self._finished):
+            if now - self._finished[old][1] < retention:
+                break
+            del self._finished[old]
+        done = self._finished.get(key)
+        return done[0] if done is not None else DEVICE_UNKNOWN
 
     def reject(self, user_code: str) -> bool:
         """Cancel the waiting login with this code, if there is one. All this
@@ -206,6 +256,7 @@ class AuthRuntime:
         self.device = DeviceFlowState()
         self.device_starts = RateLimiter(clock=monotonic)
         self.device_rejects = RateLimiter(clock=monotonic)
+        self.device_status_checks = RateLimiter(clock=monotonic)
         self.monotonic = monotonic
         self.sleep = sleep
         self.bound: dict[tuple[str, str], RouteEntry] = {}

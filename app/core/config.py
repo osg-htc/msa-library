@@ -203,6 +203,25 @@ class Settings(BaseSettings):
     sweep_max_age_hours: int = 24
     sweep_default_limit: int = 50
     sweep_budget_seconds: int = 600
+    # In-flight alignment claims (app/services/in_flight_service.py). Best
+    # effort and informational: nothing else depends on them.
+    #   in_flight_enabled               kill switch. False => queries skip the
+    #                                   lookup, uploads skip the close-out and
+    #                                   claim POSTs answer "not recorded".
+    #   in_flight_max_age_hours         a claim that never heartbeats expires
+    #                                   this long after it starts.
+    #   in_flight_heartbeat_timeout_minutes
+    #                                   each heartbeat moves the expiry to
+    #                                   now + this.
+    #   in_flight_statement_timeout_ms  cap on any in-flight SQL statement that
+    #                                   runs inside a query/upload/claim request;
+    #                                   on timeout the in-flight part is dropped
+    #                                   and the main operation continues.
+    # The two age settings are overridable via app_settings (PUT /v1/admin/config).
+    in_flight_enabled: bool = True
+    in_flight_max_age_hours: int = Field(default=24, gt=0, le=8760)
+    in_flight_heartbeat_timeout_minutes: int = Field(default=60, gt=0, le=525_600)
+    in_flight_statement_timeout_ms: int = Field(default=500, gt=0, le=60_000)
     # Coarsen the read-side last_accessed_at bump: only update when the stored
     # value is older than this, bounding write amplification on hot sequences.
     access_bump_granularity_seconds: int = 86_400

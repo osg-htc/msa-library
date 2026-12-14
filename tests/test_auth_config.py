@@ -193,6 +193,7 @@ APP_ROUTES = [
     ("/v2/query", {"POST"}),
     ("/v1/uploads/request", {"POST"}),
     ("/v1/uploads/{ingestion_id}/complete", {"POST"}),
+    ("/v1/in-flight/claims", {"POST"}),
     ("/v1/admin/config", {"GET", "PUT"}),
 ]
 

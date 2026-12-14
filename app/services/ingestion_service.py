@@ -53,6 +53,7 @@ from app.services.entry_access import (
     public_sql,
     readable_sql,
 )
+from app.services.in_flight_service import InFlightService
 from app.services.namespace_capacity import NamespaceCapacityGate
 from app.services.osdf_client import ObjectTooLarge, OsdfClient
 from app.services.sequence_service import SequenceService
@@ -157,6 +158,7 @@ class IngestionService:
         classifier: Classifier,
         namespaces: NamespaceRegistry,
         capacity: NamespaceCapacityGate,
+        in_flight: InFlightService | None = None,
     ):
         self.session = session
         self.tokens = token_issuer
@@ -167,6 +169,10 @@ class IngestionService:
         self.classifier = classifier
         self.namespaces = namespaces
         self.capacity = capacity
+        # Best-effort in-flight claim close-out on request_upload. None for
+        # the background-verify / sweeper copies (with_session), which never
+        # handle an upload request.
+        self.in_flight = in_flight
 
     def with_session(self, session: AsyncSession) -> IngestionService:
         """Same process-wide collaborators (token issuer, OSDF client, a3m
@@ -338,6 +344,20 @@ class IngestionService:
             )
         ).one_or_none()
         if live is not None:
+            # The alignment the job claimed is already available, so its
+            # in-flight claim is moot. Committed here because the raise below
+            # rolls the request transaction back; best-effort like every
+            # in-flight step -- the 409 goes out regardless.
+            if self.in_flight is not None and req.in_flight_claim_id:
+                try:
+                    if await self.in_flight.close_for_upload(
+                        req.in_flight_claim_id, r.seq_hash, why="already_cached"
+                    ):
+                        await self.session.commit()
+                except Exception:  # noqa: BLE001 - must not mask AlreadyCached
+                    log.warning(
+                        "in-flight close on already-cached failed", exc_info=True
+                    )
             raise AlreadyCached(
                 f"{req.source} a3m for this sequence (db_version="
                 f"{req.db_version}) is already cached",
@@ -494,6 +514,18 @@ class IngestionService:
                         "id": ingestion_id,
                     },
                 )
+
+        # Close the job's in-flight claim now that its upload is registered,
+        # and record the claim id on the ingestion row. Savepoint-isolated and
+        # never raises (InFlightService contract); the INSERT above
+        # deliberately knows nothing about in-flight claims.
+        if self.in_flight is not None and req.in_flight_claim_id:
+            await self.in_flight.close_for_upload(
+                req.in_flight_claim_id,
+                r.seq_hash,
+                why="upload_request",
+                ingestion_id=ingestion_id,
+            )
 
         log.info(
             "upload-request ingestion=%s seq_hash=%s source=%s db_version=%s "

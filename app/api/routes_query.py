@@ -18,8 +18,9 @@ from app.auth.device_route import PolicyRoute
 from app.core.access_log import note
 from app.core.metrics import QUERY_INFLIGHT, record_query
 from app.schemas.query import QueryHit, QueryRequest, QueryResponse, QuerySeqResult
-from app.services.deps import get_sequence_service
+from app.services.deps import get_in_flight_service, get_sequence_service
 from app.services.entry_access import Viewer
+from app.services.in_flight_service import InFlightService
 from app.services.sequence_service import SequenceService
 
 log = logging.getLogger("af3cache.query")
@@ -53,6 +54,7 @@ async def query(
     notice: AccessNotice,
     principal: CurrentPrincipal,
     svc: SequenceService = Depends(get_sequence_service),
+    in_flight_svc: InFlightService = Depends(get_in_flight_service),
 ) -> QueryResponse:
     """Cached MSAs for a sequence or a batch of hashes.
 
@@ -101,6 +103,13 @@ async def query(
                 )
             )
 
+        # Open in-flight claims per hash. Best-effort by contract: lookup()
+        # is savepoint-isolated, time-bounded and returns {} on any problem,
+        # so it cannot fail this read. It MUST stay above the query_metrics
+        # bump: that upsert takes today's hot row lock until commit, and a
+        # slow lookup under that lock would serialise every concurrent query.
+        in_flight = await in_flight_svc.lookup(order)
+
         # Best-effort per-day metrics. Bumped *after* grouping so hit_count sees
         # the post-collision-guard picture. Wrapped in a SAVEPOINT so a write
         # failure here (table missing, lock timeout, etc.) doesn't invalidate the
@@ -120,7 +129,12 @@ async def query(
 
         return QueryResponse(
             results=[
-                QuerySeqResult(seq_hash=h, found=bool(grouped[h]), hits=grouped[h])
+                QuerySeqResult(
+                    seq_hash=h,
+                    found=bool(grouped[h]),
+                    hits=grouped[h],
+                    in_flight=in_flight.get(h, []),
+                )
                 for h in order
             ],
             notice=notice,

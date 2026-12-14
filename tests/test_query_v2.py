@@ -46,7 +46,8 @@ async def test_v2_is_public_and_miss_is_byte_identical_to_v1(client, stub):
     assert r1.status_code == r2.status_code == 200
     assert r2.content == r1.content
     assert r2.json() == {"results": [{
-        "seq_hash": sequence_hash(QUERY), "found": False, "hits": []}]}
+        "seq_hash": sequence_hash(QUERY), "found": False, "hits": [],
+        "in_flight": []}]}
     assert stub.calls == []
 
 
@@ -68,7 +69,7 @@ async def test_v2_miss_without_opt_in_never_calls_similarity(client, db_session,
     stub.hits = [hit(sequence_hash(NEIGHBOUR))]
     r = await client.post("/v2/query", json={"sequence": QUERY})
     assert r.json()["results"][0] == {"seq_hash": sequence_hash(QUERY), "found": False,
-                                      "hits": []}
+                                      "hits": [], "in_flight": []}
     assert stub.calls == []
 
 
@@ -137,7 +138,7 @@ async def test_similar_hits_keep_ranking_and_honour_source_filters(client, db_se
 async def test_similarity_no_neighbours_is_a_plain_miss(client, db_session, stub):
     r = await client.post("/v2/query", json={"sequence": QUERY, "similarity_search": True})
     assert r.json()["results"][0] == {"seq_hash": sequence_hash(QUERY), "found": False,
-                                      "hits": []}
+                                      "hits": [], "in_flight": []}
     assert stub.calls == [QUERY]
 
 

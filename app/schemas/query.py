@@ -13,6 +13,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, model_validator
 
 from app.core.hashing import is_valid_seq_hash
+from app.schemas.in_flight import InFlightClaim
 
 
 class QueryRequest(BaseModel):
@@ -70,6 +71,12 @@ class QuerySeqResult(BaseModel):
     seq_hash: str
     found: bool
     hits: list[QueryHit]
+    # Open in-flight claims for this exact seq_hash: someone is computing an
+    # alignment right now. Informational and best-effort -- [] means "none
+    # known", including when the lookup was skipped or failed. `found` is
+    # unaffected (cached hits only). Each item carries db_version so a client
+    # can ignore claims for a bundle it does not want.
+    in_flight: list[InFlightClaim] = Field(default_factory=list)
 
 
 class AccessNotice(BaseModel):

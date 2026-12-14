@@ -17,6 +17,8 @@ class AdminConfig(BaseModel):
     token_ttl_seconds: int
     osdf_namespace_template: str
     reap_grace_hours: int
+    in_flight_max_age_hours: int
+    in_flight_heartbeat_timeout_minutes: int
 
 
 class AdminConfigUpdate(BaseModel):
@@ -24,6 +26,10 @@ class AdminConfigUpdate(BaseModel):
     token_ttl_seconds: int | None = Field(default=None, gt=0)
     osdf_namespace_template: str | None = None
     reap_grace_hours: int | None = Field(default=None, gt=0)
+    in_flight_max_age_hours: int | None = Field(default=None, gt=0, le=8760)
+    in_flight_heartbeat_timeout_minutes: int | None = Field(
+        default=None, gt=0, le=525_600
+    )
 
     @model_validator(mode="after")
     def _check(self) -> AdminConfigUpdate:
@@ -34,6 +40,8 @@ class AdminConfigUpdate(BaseModel):
                 self.token_ttl_seconds,
                 self.osdf_namespace_template,
                 self.reap_grace_hours,
+                self.in_flight_max_age_hours,
+                self.in_flight_heartbeat_timeout_minutes,
             )
         ):
             raise ValueError("provide at least one field to update")

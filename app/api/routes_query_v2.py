@@ -36,8 +36,13 @@ from app.schemas.query_v2 import (
     QuerySeqResultV2,
     SimilarityStats,
 )
-from app.services.deps import get_sequence_service, get_similarity_service
+from app.services.deps import (
+    get_in_flight_service,
+    get_sequence_service,
+    get_similarity_service,
+)
 from app.services.entry_access import Viewer
+from app.services.in_flight_service import InFlightService
 from app.services.sequence_service import LookupRow, SequenceService
 from app.services.similarity import SimilarityServiceBase
 
@@ -77,6 +82,7 @@ async def query_v2(
     svc: SequenceService = Depends(get_sequence_service),
     similarity: SimilarityServiceBase = Depends(get_similarity_service),
     similarity_access: OptionGrant = Depends(_similarity_gate),
+    in_flight_svc: InFlightService = Depends(get_in_flight_service),
 ) -> QueryResponseV2:
     """/v1/query plus the opt-in similarity search.
 
@@ -125,6 +131,10 @@ async def query_v2(
                 )
                 continue
             grouped.setdefault(r.seq_hash, []).append(_hit_from_row(r))
+
+        # Same best-effort in-flight lookup as /v1/query (exact hashes only),
+        # and like there it must run BEFORE the query_metrics row lock below.
+        in_flight = await in_flight_svc.lookup(order)
 
         # Exact hits only: the cache hit ratio keeps its meaning. Similarity
         # outcomes are counted separately in af3cache_similarity_total.
@@ -175,6 +185,7 @@ async def query_v2(
                     found=bool(grouped[h]),
                     match_type=match_type[h],
                     hits=grouped[h],
+                    in_flight=in_flight.get(h, []),
                 )
                 for h in order
             ],

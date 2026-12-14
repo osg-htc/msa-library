@@ -88,6 +88,34 @@ async def test_v2_query_matrix(client, install_auth, fake_cilogon):
     assert r.status_code == 401
 
 
+async def test_in_flight_matrix(client, install_auth, fake_cilogon):
+    """/v1/in-flight/**: the uploads callers, but a request without a
+    credential is refused outright and never offered a device login."""
+    install_auth()
+    body = {"sequence": "MKTAYIAKQR", "db_version": "2026_01"}
+    url = "/v1/in-flight/claims"
+    ok = await client.post(url, json=body, headers=bearer(fake_cilogon.issue_token([USERS])))
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["in_flight_claim_id"]
+    assert (await client.post(url, json=body, headers=KEY)).status_code == 200
+    r = await client.post(
+        url, json=body, headers=bearer(fake_cilogon.issue_token(["CO:members:active"]))
+    )
+    assert r.status_code == 403
+    r = await client.post(url, json=body)
+    assert r.status_code == 401
+    assert r.headers["content-type"].startswith("application/json")  # no device stream
+
+
+async def test_in_flight_is_key_gated_when_the_policy_is_off(client):
+    """`enabled: false` (the suite default): the API key, as for uploads."""
+    body = {"sequence": "MKTAYIAKQR", "db_version": "2026_01"}
+    assert (await client.post("/v1/in-flight/claims", json=body)).status_code == 401
+    r = await client.post("/v1/in-flight/claims", json=body, headers={"X-API-Key": "nope"})
+    assert r.status_code in (401, 403)
+    assert (await client.post("/v1/in-flight/claims", json=body, headers=KEY)).status_code == 200
+
+
 async def test_uploads_matrix(client, install_auth, fake_cilogon):
     install_auth()
     ok = await client.post(
@@ -313,7 +341,8 @@ async def test_anonymous_hint_headers_and_body(client, install_auth, fake_cilogo
     r = await client.post("/v1/query", json=Q)
     assert r.status_code == 200
     assert r.json() == {
-        "results": [{"seq_hash": h, "found": False, "hits": []}], "notice": notice}
+        "results": [{"seq_hash": h, "found": False, "hits": [], "in_flight": []}],
+        "notice": notice}
     assert r.headers["x-access-hint"] == notice["message"]
     assert r.headers["x-access-hint-url"] == notice["url"]
 
@@ -324,7 +353,8 @@ async def test_anonymous_hint_headers_and_body(client, install_auth, fake_cilogo
     # members and key callers: body exactly as before, no hint
     for headers in (bearer(fake_cilogon.issue_token([USERS])), KEY):
         r = await client.post("/v1/query", json=Q, headers=headers)
-        assert r.json() == {"results": [{"seq_hash": h, "found": False, "hits": []}]}
+        assert r.json() == {
+            "results": [{"seq_hash": h, "found": False, "hits": [], "in_flight": []}]}
         assert "x-access-hint" not in r.headers
 
 

@@ -135,6 +135,25 @@ def _fmt(value) -> str:  # noqa: ANN001
     return json.dumps(text)
 
 
+# Path parameters that are secrets and must not be logged whole. An in-flight
+# claim id is the claimant's only proof of ownership (app/services/
+# in_flight_service.py), so the line carries the same 8-character prefix the
+# service logs: enough to follow one claim, not enough to act on it.
+_SECRET_PATH_PARAMS = ("claim_id",)
+_SECRET_PREFIX_CHARS = 8
+
+
+def _logged_path(scope) -> str:  # noqa: ANN001
+    path = scope.get("path") or "-"
+    params = scope.get("path_params")
+    if isinstance(params, dict):
+        for name in _SECRET_PATH_PARAMS:
+            value = params.get(name)
+            if isinstance(value, str) and len(value) > _SECRET_PREFIX_CHARS:
+                path = path.replace(value, value[:_SECRET_PREFIX_CHARS])
+    return path
+
+
 def access_line(scope, status: int, seconds: float) -> str | None:  # noqa: ANN001
     """The access log line for a finished request, or None for a quiet route."""
     route = _route_label(scope)
@@ -143,7 +162,7 @@ def access_line(scope, status: int, seconds: float) -> str | None:  # noqa: ANN0
     client = scope.get("client")
     parts = [
         _fmt(scope.get("method", "UNKNOWN")),
-        _fmt(scope.get("path") or "-"),  # never the query string
+        _fmt(_logged_path(scope)),  # never the query string, never a claim id
         f"route={_fmt(route)}",
         f"status={status}",
         f"ms={seconds * 1000:.1f}",

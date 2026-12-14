@@ -96,11 +96,50 @@ OSPool job ──HTTP──> FastAPI (this repo) ──> PostgreSQL
 - `GET /v1/admin/auth/cache`, `POST /v1/admin/auth/cache/flush`,
   `POST /v1/admin/auth/cache/evict` — inspect, clear, or evict one identity
   from the in-memory inbound token cache (see "Access control").
+- `GET /v1/entries` — browse and text-search entries, newest first,
+  cursor-paginated: `q` (substring of name or species, or a hash prefix),
+  `species`, `source`, `visibility`, `classified`. Same access as
+  `/v1/query`; a signed-in caller also sees their own private entries.
+  See `deploy/jetstream2/docs/private-entries.md`, "Browsing".
+- `GET /v1/device/{user_code}` — state of a device login for the portal's
+  device page: `{"status": "pending|approved|denied|expired|unknown"}`. No
+  token, rate-limited per address, finished logins remembered for an hour.
+- `POST /v1/device/{user_code}/reject` — the portal's device page cancels a
+  device login that is waiting for approval. No token, always 204, can only
+  cancel, rate-limited per address. With `device_flow.portal_base_url` set,
+  device logins point people at `<portal>/device?code=<user_code>` first
+  (`deploy/jetstream2/docs/auth.md`, "Interactive device login").
 - `GET /healthz` — DB ping, no auth. `GET /v1/stats` is public too.
+
+### Visibility
+
+An entry is `public` (default) or `private`. `POST /v1/uploads/request` takes
+an optional `visibility`; omitted means public, so existing clients are
+unaffected. A private entry is returned only to its owner, the CILogon
+identity (`sub`) that requested the upload; every other caller gets the
+answer they would get if it did not exist, on exact queries, similarity
+search and `/v1/stats`. The owner also gets their private entries as similar
+hits (searched from a per-request target, never from the shared similarity
+databases). Query hits carry `visibility` and an opaque
+`entry_id`. The owner can make a private entry public with
+`PATCH /v1/entries/{entry_id}` (`{"visibility": "public"}`, one-way).
+`GET /v1/uploads/{ingestion_id}` reads an upload's status without changing
+it (uploader and admins only).
+`GET /v1/user` tells a signed-in caller who the Library takes them to be
+(`sub`, policy `groups`, `can_upload`, `is_admin`,
+`can_use_similarity_search`, the `enrollment` flow when they cannot upload,
+and counts of their own uploads).
+`GET /v1/user/contributions` lists the caller's own uploads (pending,
+rejected and published), cursor-paginated.
+`POST /v1/entries/{entry_id}/read-token` (a read-only token for one object) is
+built but disabled (`409 read_tokens_disabled`) until private objects have a
+protected OSDF namespace; today the file itself is publicly readable. Details, decisions and the 0019 deploy/rollback steps:
+`deploy/jetstream2/docs/private-entries.md`.
 
 ### Retention & identity
 
-A cached entry is identified by `(sequence, source, db_version)` — the job
+A cached entry is identified by `(sequence, source, db_version)`, plus the
+owner for a private entry — the job
 declares the reference-DB bundle version it used; two db_versions of the same
 seq+source coexist and `db_version` is returned in every hit (the job picks).
 Retention is **access-based**: an entry not *queried* within its source's

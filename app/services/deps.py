@@ -26,6 +26,7 @@ from app.services.ingestion_sweeper import IngestionSweeper
 from app.services.maintenance_service import MaintenanceService
 from app.services.namespace_capacity import NamespaceCapacityGate
 from app.services.osdf_client import OsdfClient, build_osdf_client
+from app.services.read_token_service import ReadTokenService
 from app.services.reclass_pipeline import ReclassRuntime, build_reclass_runtime
 from app.services.sequence_service import SequenceService
 from app.services.settings_service import SettingsService
@@ -67,6 +68,13 @@ def get_capacity_gate() -> NamespaceCapacityGate:
 def get_token_issuer() -> TokenIssuer:
     """Process-singleton: the local signer's key must stay stable across requests."""
     return build_token_issuer(get_settings(), namespaces=get_namespace_registry())
+
+
+def get_read_token_service(
+    tokens: TokenIssuer = Depends(get_token_issuer),
+    namespaces: NamespaceRegistry = Depends(get_namespace_registry),
+) -> ReadTokenService:
+    return ReadTokenService(tokens, namespaces)
 
 
 def get_settings_service(

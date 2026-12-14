@@ -41,6 +41,17 @@
 # NEW uploads (alerts: warning below 20%, critical below this value).
 min_headroom_pct: 10
 
+# Read tokens for single objects (POST /v1/entries/{entry_id}/read-token).
+# OFF by default, and off when this block is absent: the Library then mints no
+# read token for anyone and the route answers 409 read_tokens_disabled.
+# Do NOT enable until private objects live in a namespace whose origin
+# refuses unauthenticated reads; see docs/private-entries.md, "Before read
+# tokens can be enabled". An api image older than this option rejects the
+# block at startup, so leave it out (not just false) if you may roll back.
+# read_tokens:
+#   enabled: false
+#   ttl_seconds: 300        # 30..3600
+
 namespaces:
   - namespace: af3-msa-library
     issuer: https://kennesaw-origin.nationalresearchplatform.org:50093/api/v1.0/issuer/ns/af3-msa-library

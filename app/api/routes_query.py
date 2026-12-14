@@ -13,12 +13,13 @@ import logging
 from fastapi import APIRouter, Depends, Request
 from sqlalchemy import text
 
-from app.auth.access import AccessNotice
+from app.auth.access import AccessNotice, CurrentPrincipal
 from app.auth.device_route import PolicyRoute
 from app.core.access_log import note
 from app.core.metrics import QUERY_INFLIGHT, record_query
 from app.schemas.query import QueryHit, QueryRequest, QueryResponse, QuerySeqResult
 from app.services.deps import get_sequence_service
+from app.services.entry_access import Viewer
 from app.services.sequence_service import SequenceService
 
 log = logging.getLogger("af3cache.query")
@@ -50,8 +51,15 @@ async def query(
     req: QueryRequest,
     request: Request,
     notice: AccessNotice,
+    principal: CurrentPrincipal,
     svc: SequenceService = Depends(get_sequence_service),
 ) -> QueryResponse:
+    """Cached MSAs for a sequence or a batch of hashes.
+
+    Every hit carries `visibility` and `entry_id`. Private entries are
+    returned to their owner only (the caller's CILogon identity); for every
+    other caller the answer is exactly what it would be if those entries did
+    not exist."""
     QUERY_INFLIGHT.inc()
     try:
         expected_seq: str | None = None
@@ -62,7 +70,9 @@ async def query(
         else:
             order = list(dict.fromkeys(req.seq_hashes or []))
 
-        rows = await svc.lookup(order, req.sources)
+        rows = await svc.lookup(
+            order, req.sources, viewer=Viewer.from_principal(principal)
+        )
 
         grouped: dict[str, list[QueryHit]] = {h: [] for h in order}
         for r in rows:
@@ -86,6 +96,8 @@ async def query(
                     a3m_sha256=r.a3m_sha256,
                     n_sequences=r.n_sequences,
                     seq_length=r.seq_length,
+                    visibility=r.visibility,
+                    entry_id=r.entry_id,
                 )
             )
 

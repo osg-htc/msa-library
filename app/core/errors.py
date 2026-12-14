@@ -39,6 +39,16 @@ class Unauthenticated(AppError):
     code = "unauthenticated"
 
 
+class LoginRejected(AppError):
+    """A device login that was waiting for approval was rejected on the
+    approval page (POST /v1/device/{user_code}/reject). Reported in-band on
+    the held connection, like every device-login failure. Running the request
+    again starts a new login."""
+
+    status_code = 401
+    code = "login_rejected"
+
+
 class Forbidden(AppError):
     """Valid identity, but no access tier of the route is satisfied. `extra`
     carries the enrollment flow. Retrying does not help."""
@@ -117,6 +127,80 @@ class AlreadyCached(AppError):
 
     status_code = 409
     code = "already_cached"
+
+
+class PrivateRequiresIdentity(AppError):
+    """`visibility: private` on an upload from a caller with no user identity
+    (API key, admin key, or any caller while token auth is disabled). A
+    private entry is readable by its owner only, so one without an owner
+    could never be read by anyone."""
+
+    status_code = 400
+    code = "private_requires_identity"
+
+
+class PrivateUploadsUnavailable(AppError):
+    """This deployment's object-name template would give a private upload a
+    guessable name (no {ingestion_id}). A deployment fault; nothing the
+    caller can fix."""
+
+    status_code = 503
+    code = "private_uploads_unavailable"
+
+
+class EntryNotFound(AppError):
+    """No entry with this id, OR one the caller may not read. Deliberately
+    one response for both, so it never confirms a private entry exists."""
+
+    status_code = 404
+    code = "entry_not_found"
+
+
+class NotEntryOwner(AppError):
+    """The caller can read the entry but does not own it."""
+
+    status_code = 403
+    code = "not_entry_owner"
+
+
+class VisibilityChangeNotAllowed(AppError):
+    """Public -> private was requested; visibility only moves to public."""
+
+    status_code = 409
+    code = "visibility_change_not_allowed"
+
+
+class ReadTokensDisabled(AppError):
+    """Read tokens exist as a feature but are switched off on this
+    deployment (`read_tokens.enabled` in the namespaces file). Only ever
+    answered to a caller who may read the entry; anyone else gets
+    entry_not_found first. Retrying does not help."""
+
+    status_code = 409
+    code = "read_tokens_disabled"
+
+
+class ReadTokenUnsupported(AppError):
+    """The entry's object is in a store this Library holds no signing key
+    for (not in the namespaces file), so it cannot mint a token for it."""
+
+    status_code = 409
+    code = "read_token_unsupported"
+
+
+class QueryTooShort(AppError):
+    """A text search term too short to be served from the trigram indexes.
+    `extra.min_length` says how long it must be."""
+
+    status_code = 400
+    code = "query_too_short"
+
+
+class InvalidCursor(AppError):
+    """A pagination cursor this API did not issue."""
+
+    status_code = 400
+    code = "invalid_cursor"
 
 
 class SequenceNotFound(AppError):

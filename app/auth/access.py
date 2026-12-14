@@ -30,6 +30,7 @@ in and a valid key is also present, the key is tried.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import logging
@@ -127,12 +128,95 @@ class DeviceFlowRequired(Exception):
         self.route_path = route_path
 
 
+# What GET /v1/device/{user_code} can say about a device login.
+DEVICE_PENDING = "pending"
+DEVICE_APPROVED = "approved"
+DEVICE_DENIED = "denied"
+DEVICE_EXPIRED = "expired"
+DEVICE_UNKNOWN = "unknown"
+
+
+def normalize_user_code(code: str) -> str:
+    """A device user code as the registry keys it: surrounding whitespace
+    dropped, case folded. Codes are shown to people and typed back, so
+    'abc-def' and 'ABC-DEF' are the same code."""
+    return code.strip().casefold()
+
+
 @dataclass
 class DeviceFlowState:
-    """Counters for held device-login connections (caps in auth.yaml)."""
+    """Held device-login connections: counters (caps in auth.yaml) and, by
+    user code, the handle that lets a waiting login be cancelled."""
 
     pending_total: int = 0
     pending_per_ip: dict[str, int] = field(default_factory=dict)
+    # normalised user code -> set once the login has been rejected. An entry
+    # exists exactly while a request is waiting on that code.
+    _rejections: dict[str, asyncio.Event] = field(default_factory=dict, repr=False)
+    # normalised user code -> (state, monotonic time it finished), for logins
+    # that are over. Kept for a while so GET /v1/device/{user_code} can say
+    # how a code ended instead of "unknown"; oldest first.
+    _finished: dict[str, tuple[str, float]] = field(default_factory=dict, repr=False)
+
+    # How a finished login is reported. `outcome` is what the held connection
+    # recorded (device_route._stream). A code nobody is waiting on any more
+    # cannot usefully be approved, so a timeout and a vanished client are
+    # reported like a lapsed code.
+    _STATE_OF_OUTCOME = {
+        "approved": DEVICE_APPROVED,
+        "denied": DEVICE_DENIED,
+        "rejected": DEVICE_DENIED,
+        "expired": DEVICE_EXPIRED,
+        "timeout": DEVICE_EXPIRED,
+        "disconnected": DEVICE_EXPIRED,
+    }
+    _MAX_FINISHED = 10_000
+
+    def register(self, user_code: str) -> asyncio.Event:
+        """Start tracking a waiting login. Returns the event its wait loop
+        watches; `reject()` sets it."""
+        key = normalize_user_code(user_code)
+        event = asyncio.Event()
+        self._rejections[key] = event
+        self._finished.pop(key, None)
+        return event
+
+    def finish(self, user_code: str, event: asyncio.Event, outcome: str, now: float) -> None:
+        """The login is over: stop tracking it as waiting and remember how it
+        ended. `now` is the runtime's monotonic clock."""
+        key = normalize_user_code(user_code)
+        if self._rejections.get(key) is not event:
+            return
+        del self._rejections[key]
+        self._finished[key] = (self._STATE_OF_OUTCOME.get(outcome, DEVICE_DENIED), now)
+        while len(self._finished) > self._MAX_FINISHED:
+            del self._finished[next(iter(self._finished))]
+
+    def status(self, user_code: str, now: float, retention: float) -> str:
+        """pending | approved | denied | expired | unknown, and nothing else:
+        no client, no user, no times."""
+        key = normalize_user_code(user_code)
+        event = self._rejections.get(key)
+        if event is not None:
+            # Rejected, but its connection has not wound up yet: already denied.
+            return DEVICE_DENIED if event.is_set() else DEVICE_PENDING
+        # Entries are in finishing order, so the expired ones are at the front.
+        for old in list(self._finished):
+            if now - self._finished[old][1] < retention:
+                break
+            del self._finished[old]
+        done = self._finished.get(key)
+        return done[0] if done is not None else DEVICE_UNKNOWN
+
+    def reject(self, user_code: str) -> bool:
+        """Cancel the waiting login with this code, if there is one. All this
+        can ever do is end a wait: it grants nothing and returns only whether
+        something was waiting (for the server's own log, never for a caller)."""
+        event = self._rejections.get(normalize_user_code(user_code))
+        if event is None:
+            return False
+        event.set()
+        return True
 
     def add(self, ip: str) -> None:
         self.pending_total += 1
@@ -171,6 +255,8 @@ class AuthRuntime:
         self.concurrency = ConcurrencyLimiter()
         self.device = DeviceFlowState()
         self.device_starts = RateLimiter(clock=monotonic)
+        self.device_rejects = RateLimiter(clock=monotonic)
+        self.device_status_checks = RateLimiter(clock=monotonic)
         self.monotonic = monotonic
         self.sleep = sleep
         self.bound: dict[tuple[str, str], RouteEntry] = {}
@@ -976,6 +1062,73 @@ class OptionGrant:
                     headers={"Retry-After": "1"},
                 )
         return None
+
+
+# Any route under the admin prefix: its auth.yaml entry is what "admin" means.
+_ADMIN_PROBE = ("/v1/admin/config", "GET")
+
+
+# The route whose policy decides "may upload".
+_UPLOAD_PROBE = ("/v1/uploads/request", "POST")
+
+
+def would_admit(principal: Principal, config: AuthConfig, path: str, method: str) -> bool:
+    """Would the policy admit this token caller to the route at `path`
+    through a membership tier (not an anonymous one)? The same tier selection
+    `enforce_access` runs for a real request to that route, stale-claims rule
+    included, so the answer cannot drift from what the route would do."""
+    if not principal.is_oidc:
+        return False
+    entry = config.entry_for(path, method)
+    if entry is None or entry.public:
+        return False
+    selected = select_tier(entry, principal, frozenset())
+    return selected.tier is not None and not entry.tiers[selected.tier].is_anonymous
+
+
+def is_admin_caller(principal: Principal, config: AuthConfig) -> bool:
+    """Would this caller be admitted to the admin routes? True for the admin
+    key, and for a token whose groups satisfy a tier of the /v1/admin/**
+    entry. There is no separate admin flag: the policy file is the single
+    definition."""
+    if principal.method == ADMIN_KEY:
+        return True
+    return would_admit(principal, config, *_ADMIN_PROBE)
+
+
+def may_upload(principal: Principal, config: AuthConfig) -> bool:
+    """Would a POST /v1/uploads/request from this token caller be admitted?"""
+    return would_admit(principal, config, *_UPLOAD_PROBE)
+
+
+def upload_enrollment(principal: Principal, config: AuthConfig) -> dict[str, str] | None:
+    """The enrollment flow (`{url, message}`) a refused upload would point
+    this caller at: the `enrollment` a 403 from POST /v1/uploads/request
+    carries, chosen by that route's `on_forbidden` rules from the caller's
+    groups. None when the policy names no flow."""
+    path, method = _UPLOAD_PROBE
+    entry = config.entry_for(path, method)
+    if entry is None or entry.public:
+        return None
+    flow = config.forbidden_enrollment(entry, principal.groups, path)
+    return flow.as_dict() if flow is not None else None
+
+
+def may_use_option(
+    principal: Principal, config: AuthConfig, path: str, method: str, option: str
+) -> bool:
+    """Would the policy let this token caller use the request option `option`
+    on the route at `path`? The route must admit the caller, and so must the
+    option's own tiers when the policy gives it any (no `options:` block
+    means the option is open to everyone the route admits). Same tier
+    selection as OptionGrant.authorize."""
+    if not would_admit(principal, config, path, method):
+        return False
+    entry = config.entry_for(path, method)
+    block = entry.options.get(option) if entry is not None else None
+    if block is None:
+        return True
+    return select_tier(block, principal, frozenset()).tier is not None
 
 
 def verified_upload_identity(

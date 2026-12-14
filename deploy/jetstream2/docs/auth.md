@@ -496,6 +496,10 @@ source".
 | `max_pending_total` | `50` | > 0. Pending logins (held connections) across all callers. |
 | `max_pending_per_ip` | `2` | > 0. Pending logins per client IP. |
 | `starts_per_minute_per_ip` | `5` | > 0. New logins per client IP per minute. |
+| `portal_base_url` | unset | `http(s)://` base URL of the web portal, no query or fragment (a trailing `/` is dropped). When set, the login link people are told to open is `<portal_base_url>/device?code=<user_code>` and the link from `verification_url_template` (or the route's `device_login_url`) is shown second, as a fallback. Unset: only that link is shown. |
+| `rejects_per_minute_per_ip` | `30` | > 0. Calls to `POST /v1/device/{user_code}/reject` per client IP per minute. |
+| `status_checks_per_minute_per_ip` | `60` | > 0. Calls to `GET /v1/device/{user_code}` per client IP per minute. |
+| `status_retention_seconds` | `3600` | > 0. How long a finished device login keeps its final state for that endpoint before it reads as `unknown`. |
 
 ### Route options
 
@@ -948,6 +952,52 @@ What to know about the stream:
   need to parse the stream to detect failure.
 - The link is built from `device_flow.verification_url_template`, or the
   route's `device_login_url`.
+- **With a portal** (`device_flow.portal_base_url` set) two links are shown.
+  The first is the portal's device page,
+  `<portal_base_url>/device?code=<user_code>`: the portal signs the person
+  in, checks that they are enrolled and active, and sends them on to the
+  identity provider's device page with the code filled in. The second is the
+  link above, introduced by "If that page is unavailable, use the identity
+  provider directly:". In NDJSON, `url` is the portal link and a new
+  `fallback_url` carries the other; without a portal there is no
+  `fallback_url` and `url` is unchanged. How the Library polls for approval
+  is the same either way.
+- **A pending login can be rejected.** `POST /v1/device/{user_code}/reject`
+  (no credential; the portal calls it when the person presses Reject before
+  signing in) marks the login that is waiting on that code as rejected. The
+  Library stops polling the identity provider for it and the waiting client
+  gets, at once, the in-band error `login_rejected` (status 401, "The
+  request was rejected."). The code is matched case-insensitively. The
+  endpoint always answers `204` with an empty body, whether or not the code
+  belongs to a waiting login, so it cannot be used to find out which codes
+  exist; it can only cancel, never approve; and it is limited per client
+  address (`rejects_per_minute_per_ip`, then `429`) in every auth mode.
+  Anyone who knows or guesses a pending code can cancel that login and
+  nothing more. Nothing is sent to the identity provider: the code stays
+  approvable there until it expires, but with nobody polling, no token is
+  ever fetched for it.
+- **The state of a login can be read.** `GET /v1/device/{user_code}` (no
+  credential) always answers `200` with `{"status": ...}` and nothing else
+  about the request, so the portal can refuse a code that can no longer be
+  approved:
+
+  | `status` | Meaning |
+  |---|---|
+  | `pending` | a client is waiting for the person to approve |
+  | `approved` | already approved |
+  | `denied` | denied at the identity provider, rejected through the reject endpoint, or approved but the login could not be completed |
+  | `expired` | can no longer be approved: the code's lifetime ran out, the Library stopped waiting (`max_wait_seconds`), or the waiting client went away |
+  | `unknown` | the Library has no record of the code |
+
+  The code is matched case-insensitively. A finished login keeps its state
+  for `status_retention_seconds` (an hour by default), then reads as
+  `unknown`. States live in the api process's memory: a restart makes every
+  code `unknown`, and at most 10,000 finished logins are remembered. Unlike
+  the reject endpoint this one does say whether a code exists, so it is
+  limited per client address (`status_checks_per_minute_per_ip`, then `429`)
+  in every auth mode. If the portal's server makes these calls, "client
+  address" is the portal's address, shared by all its visitors; the same is
+  true of the reject limit.
 - The login is for that one request. No session is kept and no token is
   returned to the caller, so each request without a credential needs its own
   login.
@@ -1243,7 +1293,7 @@ no block.
 | `af3cache_token_cache_total` | `result` (`hit`, `miss`, `revalidated`, `rejected`, `negative_hit`, `stale_served`, `expired`, `unavailable`, `aud_mismatch`, `iss_mismatch`) | token cache outcomes |
 | `af3cache_token_cache_entries` | | entries held, negative ones included; compare with `max_entries` |
 | `af3cache_idp_requests_total` | `endpoint` (`discovery`, `userinfo`, `device_authorization`, `token`), `result` (`ok`, `rejected`, `unavailable`) | outbound calls to CILogon |
-| `af3cache_device_flow_total` | `result` (`started`, `approved`, `denied`, `expired`, `timeout`, `disconnected`, `capped`, `idp_unavailable`) | device logins by outcome |
+| `af3cache_device_flow_total` | `result` (`started`, `approved`, `denied`, `expired`, `timeout`, `rejected`, `disconnected`, `capped`, `idp_unavailable`) | device logins by outcome |
 | `af3cache_device_flow_pending` | | logins waiting for a human (held connections) |
 
 Device-login responses are counted as requests but left out of

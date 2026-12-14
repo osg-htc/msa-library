@@ -124,6 +124,54 @@ routes:
         credentials: [bearer, device, api_key]   # drop api_key to end the migration window
         stale_claims: allow
 
+  # Browse / text-search entries. Same standing as /v1/query: members
+  # unlimited, anonymous callers allowed but rate-limited by IP. A signed-in
+  # caller additionally gets their own private entries. MUST stay above the
+  # "/v1/entries/**" entry below, which would otherwise match it (first match
+  # wins) and make browsing tokens-only.
+  - match: {path: /v1/entries, methods: [GET]}
+    optional: true
+    on_no_credential: anonymous
+    on_idp_unavailable: anonymous
+    anonymous_hint: signin
+    tiers:
+      - who: [users, admins]
+        credentials: [bearer, device, api_key]
+        rate_limit: none
+        stale_claims: allow
+      - who: anonymous
+        rate_limit: {per_minute: 60, burst: 20, key: ip}
+
+  # Per-entry actions (make a private entry public). Token callers only: the
+  # owner is a CILogon identity, so a key could never act on an entry.
+  # `optional: true` lets this file also start an api image that predates
+  # these routes (rollback).
+  - match: {path: "/v1/entries/**"}
+    optional: true
+    on_no_credential: reject
+    on_idp_unavailable: 503
+    on_forbidden:
+      - who: [enrolled_inactive]
+        enrollment: inactive
+      - enrollment: member
+    tiers:
+      - who: [users]
+        credentials: [bearer, device]
+        stale_claims: deny
+
+  # The caller's own view (their uploads). Any valid CILogon token: these
+  # routes only ever return the caller's own data, and a member who has gone
+  # inactive should still be able to see what they contributed.
+  - match: {path: "/v1/user/**"}
+    optional: true
+    on_no_credential: reject
+    on_idp_unavailable: 503
+    tiers:
+      - who: authenticated
+        credentials: [bearer, device]
+        rate_limit: {per_minute: 120, key: identity}
+        stale_claims: allow
+
   - match: {path: "/v1/admin/**"}
     on_no_credential: device_flow
     on_idp_unavailable: 503
@@ -136,6 +184,14 @@ routes:
         credentials: [bearer, device, admin_key] # keep admin_key until cron has a token credential
         stale_claims: deny
 
+  # For the portal's device page: GET /v1/device/{user_code} reads the state
+  # of a device login, POST /v1/device/{user_code}/reject cancels a waiting
+  # one. Token-less by design (the person has not signed in yet); neither can
+  # approve anything. Rate-limited per client address in the handlers
+  # (device_flow.*_per_minute_per_ip), in every mode.
+  - match: {path: "/v1/device/**"}
+    public: true
+    optional: true
   - match: {path: /healthz}
     public: true
   - match: {path: /v1/stats}
@@ -162,3 +218,15 @@ device_flow:
   max_pending_total: 50
   max_pending_per_ip: 2
   starts_per_minute_per_ip: 5
+  # The web portal. When set, a device login tells people to open
+  #   <portal_base_url>/device?code=<user_code>
+  # (the portal signs them in, checks enrolment, then sends them to the
+  # identity provider's device page) and shows the link above as a fallback.
+  # Unset: only the link above is shown.
+  # portal_base_url: "https://portal.example.org"
+  # Calls to POST /v1/device/{user_code}/reject allowed per client address.
+  rejects_per_minute_per_ip: 30
+  # Calls to GET /v1/device/{user_code} allowed per client address, and how
+  # long a finished login keeps its final state there before it is "unknown".
+  status_checks_per_minute_per_ip: 60
+  status_retention_seconds: 3600

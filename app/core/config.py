@@ -64,6 +64,10 @@ class Settings(BaseSettings):
     # How long the per-namespace usage snapshot (bytes on each store, for the
     # capacity gate) is cached in-process before it is re-queried.
     namespace_usage_ttl_seconds: int = 60
+    # How long GET /v1/stats reuses its library counts (public entries only,
+    # about 0.7 s to compute on 1.6M entries) before recomputing. 0 = never
+    # cache. The query counters on that route are always live.
+    stats_cache_seconds: int = 60
 
     # OSDF client (upload-complete fetch+verify, reaper object rm).
     osdf_client_impl: str = "pelican"  # pelican | dryrun | stub

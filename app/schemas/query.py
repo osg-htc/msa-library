@@ -8,6 +8,8 @@ explicit, machine-checkable signal: HTTP 200 with `found=false` and an empty
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, Field, model_validator
 
 from app.core.hashing import is_valid_seq_hash
@@ -46,6 +48,22 @@ class QueryHit(BaseModel):
     a3m_sha256: str | None = None
     n_sequences: int | None = None
     seq_length: int | None = None
+    visibility: Literal["public", "private"] = Field(
+        default="public",
+        description=(
+            "'public': every caller gets this hit. 'private': only its owner "
+            "does (the caller, identified by their CILogon token). Callers "
+            "without a user identity (anonymous, API key) only ever see "
+            "'public' hits."
+        ),
+    )
+    entry_id: str | None = Field(
+        default=None,
+        description=(
+            "Opaque id of the cache entry, for the /v1/entries/{entry_id} "
+            "endpoints. Stable for the life of the entry."
+        ),
+    )
 
 
 class QuerySeqResult(BaseModel):

@@ -406,11 +406,38 @@ class DeviceFlowConfig(BaseModel):
     max_pending_total: int = Field(default=50, gt=0)
     max_pending_per_ip: int = Field(default=2, gt=0)
     starts_per_minute_per_ip: int = Field(default=5, gt=0)
+    # Base URL of the web portal, whose /device page signs the person in,
+    # checks enrolment, then sends them on to the identity provider's device
+    # page. When set, `<portal_base_url>/device?code=<user_code>` is the link
+    # a device login tells people to open, and the link built from
+    # `verification_url_template` is shown as a fallback. Unset: only the
+    # latter is shown, as before.
+    portal_base_url: str | None = None
+    # POST /v1/device/{user_code}/reject calls allowed per client address.
+    rejects_per_minute_per_ip: int = Field(default=30, gt=0)
+    # GET /v1/device/{user_code} calls allowed per client address. It answers
+    # whether a code exists, so this is what bounds guessing.
+    status_checks_per_minute_per_ip: int = Field(default=60, gt=0)
+    # How long a finished login is remembered, so that endpoint can answer
+    # approved / denied / expired instead of unknown.
+    status_retention_seconds: float = Field(default=3600, gt=0)
 
     @field_validator("verification_url_template")
     @classmethod
     def _tmpl(cls, v: str) -> str:
         return _check_template(v, _DEVICE_PLACEHOLDERS, require="user_code")
+
+    @field_validator("portal_base_url")
+    @classmethod
+    def _portal(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        # A plain base URL: http(s), no placeholders, no query or fragment
+        # (the path and the `code` parameter are appended to it).
+        v = _check_template(v, frozenset()).rstrip("/")
+        if "?" in v or "#" in v:
+            raise ValueError(f"portal_base_url {v!r} must not carry a query or fragment")
+        return v
 
 
 class AuthFile(BaseModel):
@@ -662,6 +689,14 @@ class AuthConfig:
             template, user_code=user_code, route=route,
             groups=",".join(entry.accepted_groups),
         )
+
+    def portal_device_url(self, user_code: str) -> str | None:
+        """The portal's device page for this code, or None when no portal is
+        configured (`device_flow.portal_base_url`)."""
+        base = self.file.device_flow.portal_base_url
+        if base is None:
+            return None
+        return f"{base}/device?code={quote(user_code, safe='')}"
 
     def publish_source_for(self, method: str, groups: frozenset[str]) -> str | None:
         """Source a verified caller's uploads publish under, or None for the

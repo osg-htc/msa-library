@@ -1141,6 +1141,13 @@ written.
 
 ---
 
+## Migration 0019 (entry visibility and ownership)
+
+Deploy and rollback steps, and what changes for hand-written SQL, are in
+[private-entries.md](private-entries.md#deploying-migration-0019).
+
+---
+
 ## Updating an instance afterwards
 
 ```bash

@@ -36,7 +36,7 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
 import yaml
@@ -105,10 +105,23 @@ class NamespaceEntry(BaseModel):
         return int(self.capacity_tb * TB)
 
 
+class ReadTokensConfig(BaseModel):
+    """`read_tokens:` block. Off unless the file says otherwise: while it is
+    off the Library mints no read token for anyone (see
+    app/services/read_token_service.py)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    # Short on purpose: the token is for fetching one object right now.
+    ttl_seconds: int = Field(default=300, ge=30, le=3600)
+
+
 class NamespacesFile(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     min_headroom_pct: float = Field(default=10, ge=0, le=100)
+    read_tokens: ReadTokensConfig = Field(default_factory=ReadTokensConfig)
     namespaces: list[NamespaceEntry]
 
     @model_validator(mode="after")
@@ -130,6 +143,7 @@ class NamespaceRegistry:
     entries: Mapping[str, NamespaceEntry]
     default_headroom_pct: float = 10.0
     source: str | None = None
+    read_tokens: ReadTokensConfig = field(default_factory=ReadTokensConfig)
 
     def __post_init__(self) -> None:
         # longest first so 'osg/af3' wins over 'osg' for osdf:///osg/af3/x
@@ -262,10 +276,13 @@ def load_namespaces(path: str | os.PathLike, *, required: bool) -> NamespaceRegi
         entries={e.namespace: e for e in parsed.namespaces},
         default_headroom_pct=parsed.min_headroom_pct,
         source=path,
+        read_tokens=parsed.read_tokens,
     )
     log.info(
-        "namespaces: loaded %d entries (%d enabled) from %s: %s",
+        "namespaces: loaded %d entries (%d enabled) from %s: %s; read_tokens=%s",
         len(reg), len(reg.enabled_namespaces()), path, ", ".join(sorted(reg.entries)),
+        f"enabled ttl={parsed.read_tokens.ttl_seconds}s"
+        if parsed.read_tokens.enabled else "disabled",
     )
     for e in parsed.namespaces:
         log.debug(

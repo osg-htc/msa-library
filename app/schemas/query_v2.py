@@ -21,7 +21,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
-from app.schemas.query import QueryHit, QueryRequest
+from app.schemas.query import AccessNotice, QueryHit, QueryRequest, _absent
 from app.services.similarity.models import SimilarityHit
 
 
@@ -76,3 +76,4 @@ class QuerySeqResultV2(BaseModel):
 
 class QueryResponseV2(BaseModel):
     results: list[QuerySeqResultV2]
+    notice: AccessNotice | None = Field(default=None, exclude_if=_absent)

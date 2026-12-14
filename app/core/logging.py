@@ -12,7 +12,8 @@ import re
 
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b")
 _KV_RE = re.compile(
-    r"(?i)\b(api[_-]?key|authorization|token|secret|password|signing[_-]?key)\b"
+    r"(?i)\b(api[_-]?key|authorization|access[_-]?token|id[_-]?token|refresh[_-]?token"
+    r"|token|client[_-]?secret|secret|device[_-]?code|password|signing[_-]?key)\b"
     r"(\s*[=:]\s*)(\S+)"
 )
 
@@ -44,3 +45,12 @@ def configure_logging(level: int = logging.INFO) -> None:
     root.handlers.clear()
     root.addHandler(handler)
     root.setLevel(level)
+    # httpx logs one INFO line per request. The device flow polls the identity
+    # provider every few seconds per waiting login, and every token
+    # revalidation is a request; af3cache_idp_requests_total already counts
+    # them. Warnings and errors still come through.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    # uvicorn's per-request lines are replaced by the `af3cache.access` line
+    # (app/core/middleware.py), which carries the same facts plus who called.
+    # uvicorn's startup and error logging is untouched.
+    logging.getLogger("uvicorn.access").setLevel(logging.WARNING)

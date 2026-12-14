@@ -11,8 +11,6 @@ No DB: /metrics needs none, and the requests used to move counters hit
 
 from __future__ import annotations
 
-import contextlib
-
 import httpx
 import pytest
 
@@ -92,18 +90,7 @@ async def test_unrouted_paths_do_not_mint_series(path):
     controlled. Everything unrouted must collapse to a single label value.
     """
     async with _client() as c:
-        # PRE-EXISTING BUG, not a metrics failure: RedactSecretsFilter's
-        # _KV_RE matches the format string's OWN placeholder in
-        # app/core/security.py ("x-api-key=%s" -> "x-api-key=<redacted>"),
-        # leaving 0 placeholders with 2 args, so record.getMessage() raises.
-        # In production this silently kills that auth-rejection log line.
-        # Scheduled for the phase 4 redaction rework.
-        #
-        # Swallowed here deliberately: the middleware records in a `finally`,
-        # so the label under test is still written even when the handler
-        # raises -- which is exactly what the assertion below checks.
-        with contextlib.suppress(TypeError):
-            await c.post(path)
+        await c.post(path)
     text = await _metrics_text()
     assert path not in text, f"raw path leaked into a metric label: {path}"
 

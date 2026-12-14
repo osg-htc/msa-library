@@ -54,6 +54,12 @@ services:
       # become healthy without it — and a missing host file makes Docker create
       # an empty DIRECTORY here, which the api reports as such.
       - ./namespaces.yaml:/etc/af3cache/namespaces.yaml:ro
+      # Inbound access policy (auth.yaml, copy of auth.yaml.example; see
+      # docs/auth.md). MANDATORY: the api refuses to start without a valid
+      # file, whatever `enabled` says inside it. AUTH_CONFIG_FILE defaults to
+      # this in-container path. Same caveat as above: a missing host file
+      # becomes an empty DIRECTORY here, which the api reports as such.
+      - ./auth.yaml:/etc/af3cache/auth.yaml:ro
       # Every private_key the registry references must be mounted read-only at
       # the in-container path the YAML names (one line per namespace):
       - /home/exouser/private-key.pem:/keys/community.pem:ro

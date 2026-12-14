@@ -1,0 +1,164 @@
+# Inbound access policy for the af3-cache API. Reference: docs/auth.md
+#
+#   cp auth.yaml.example auth.yaml && chmod 600 auth.yaml
+#
+# The file is MANDATORY (the api refuses to start without it) and is read once
+# at startup: edit, then `up -d --no-build --force-recreate api`.
+# Check a file before restarting:
+#   docker compose ... run --rm --no-deps --entrypoint \
+#     'python -m app.core.auth_config /etc/af3cache/auth.yaml' api
+
+# false = exactly the pre-OIDC behaviour: /v1/query and /v2/query public and
+# unlimited, /v1/uploads/* behind API_KEYS, /v1/admin/* behind ADMIN_API_KEY.
+# This is the rollback switch. The rest of the file is still validated.
+enabled: false
+
+# monitor = uploads/admin still need a valid credential (a key, or a token that
+#           satisfies the tier); query routes stay open and unlimited; group
+#           failures on query routes, rate limits, concurrency caps and
+#           device-flow requirements are only counted and logged.
+# enforce = everything below applies.
+enforcement: monitor
+
+issuers:
+  cilogon:
+    issuer: https://cilogon.org          # endpoints come from OIDC discovery
+    # The WHOLE client ID exactly as COmanage shows it, replacing CHANGE-ME
+    # entirely. It looks like "cilogon:oa4mp,2012:/client_id/<hex>".
+    client_id: "CHANGE-ME"
+    client_secret: "CHANGE-ME"
+    device_scopes: [openid, profile, email, org.cilogon.userinfo]
+    requester_claims: [eppn, email, sub] # first present wins
+    # userinfo `aud` must equal client_id or one of these. Add the client ID
+    # that credmon's job tokens carry if it differs from the one above.
+    accepted_audiences: []
+    token_cache:
+      revalidate_after_seconds: 60       # younger than this: no upstream call
+      negative_cache_seconds: 60         # how long a rejected token stays rejected
+      token_lifetime_seconds: 900        # evict at nbf + this (mirror the client registration)
+      upstream_timeout_seconds: 5
+      max_entries: 10000
+
+# Named claim rules. `contains` is an exact element match on a list claim.
+groups:
+  users:  {claim: isMemberOf, contains: "CO:COU:Alignment Service User:members:active"}
+  admins: {claim: isMemberOf, contains: "CO:COU:Alignment Service User:admins"}
+  # Used only to pick a 403 message; never listed in a tier.
+  enrolled_inactive:
+    all_of:
+      - {claim: isMemberOf, contains: "CO:COU:Alignment Service User:members:all"}
+      - not: {claim: isMemberOf, contains: "CO:COU:Alignment Service User:members:active"}
+  # Example of a compound rule: admins who signed in with MFA.
+  # admins_mfa:
+  #   all_of:
+  #     - {claim: isMemberOf, contains: "CO:COU:Alignment Service User:admins"}
+  #     - {claim: acr, equals: "https://refeds.org/profile/mfa"}
+
+# Flows shown to refused or anonymous callers. URLs may use {route} and {groups}.
+enrollments:
+  member:
+    url: "https://osg-htc.org/alignment-library-enrollment"
+    message: "Sign in with your institutional ID; once enrolled, retry."
+  inactive:
+    url: "https://osg-htc.org/alignment-library-enrollment"
+    message: "Your Alignment Service membership is not active."
+  admin:
+    url: "https://osg-htc.org/alignment-library-enrollment"
+    message: "Admin access is granted by staff."
+  signin:
+    url: "https://osg-htc.org/alignment-library-enrollment"
+    message: "Sign in for unlimited queries."
+
+default_enrollment: member
+
+# First matching entry wins; within an entry the first tier the caller
+# satisfies decides access and limits. Every route of the app must be covered.
+routes:
+  - match: {path: /v1/query, methods: [POST]}
+    on_no_credential: anonymous           # anonymous | device_flow | reject
+    on_idp_unavailable: anonymous         # anonymous | 503 | 401
+    anonymous_hint: signin
+    tiers:
+      - who: [users, admins]
+        credentials: [bearer, device, api_key]
+        rate_limit: none
+        stale_claims: allow
+      - who: anonymous
+        rate_limit: {per_minute: 60, burst: 20, key: ip}
+
+  - match: {path: /v2/query}
+    on_no_credential: device_flow
+    on_idp_unavailable: 503
+    tiers:
+      - who: [users]
+        credentials: [bearer, device]
+        rate_limit: {per_minute: 600, key: identity}
+        concurrency: {max_in_flight: 4, key: identity}
+        stale_claims: allow
+    # Separate controls for one opt-in request feature, on top of the tiers
+    # above (docs/auth.md, "Route options"). Without a block the feature is
+    # open to everyone the route admits. Not admitted by any option tier: 403
+    # whenever the flag is set. The option's limits have their own buckets and
+    # are charged only when a search actually runs (an exact miss): 429.
+    # The numbers below are placeholders; choose them before uncommenting.
+    # options:
+    #   similarity_search:
+    #     on_forbidden: member              # optional; default: the route's
+    #     tiers:
+    #       - who: [admins]
+    #         rate_limit: none
+    #       - who: [users]
+    #         rate_limit: {per_minute: 30, burst: 10, key: identity}
+    #         concurrency: {max_in_flight: 1, key: identity}
+    #         stale_claims: allow
+
+  - match: {path: "/v1/uploads/**"}
+    on_no_credential: device_flow
+    on_idp_unavailable: 503
+    on_forbidden:
+      - who: [enrolled_inactive]
+        enrollment: inactive
+      - enrollment: member
+    tiers:
+      - who: [users]
+        credentials: [bearer, device, api_key]   # drop api_key to end the migration window
+        stale_claims: allow
+
+  - match: {path: "/v1/admin/**"}
+    on_no_credential: device_flow
+    on_idp_unavailable: 503
+    on_forbidden:
+      - who: [users]
+        enrollment: admin
+      - enrollment: member
+    tiers:
+      - who: [admins]
+        credentials: [bearer, device, admin_key] # keep admin_key until cron has a token credential
+        stale_claims: deny
+
+  - match: {path: /healthz}
+    public: true
+  - match: {path: /v1/stats}
+    public: true
+  - match: {path: /metrics}
+    public: true
+    optional: true                        # only mounted when METRICS_ENABLED
+  - match: {path: /.well-known/jwks.json}
+    public: true
+    optional: true                        # only mounted for self-signing token issuers
+
+# Which verified callers publish under which source. Anyone else publishes as
+# community-contributed. API-key uploads never qualify.
+upload_sources:
+  - source: OSG-Generated
+    who: [admins]
+    credentials: [bearer, device]
+
+device_flow:
+  # May later point at an osg-htc.org redirect page. Placeholders: {user_code},
+  # {route}, {groups}.
+  verification_url_template: "https://cilogon.org/device/?user_code={user_code}"
+  max_wait_seconds: 600
+  max_pending_total: 50
+  max_pending_per_ip: 2
+  starts_per_minute_per_ip: 5

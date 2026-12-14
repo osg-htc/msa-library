@@ -15,12 +15,15 @@ BaseHTTPMiddleware, for three concrete reasons:
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 
+from app.core.access_log import STATE_KEY
 from app.core.metrics import record_request
 
 log = logging.getLogger("af3cache.metrics")
+access_log = logging.getLogger("af3cache.access")
 
 # Requests that never matched a route (404s, and anything CORSMiddleware rejects
 # before routing) all collapse to this single label value. Without it, internet
@@ -95,6 +98,98 @@ class MetricsMiddleware:
                     template,
                     status,
                     time.perf_counter() - start,
+                    # set by app/auth/device_route.py (literal, to keep this
+                    # module import-free of the auth package)
+                    observe_duration=not scope.get("af3cache.device_flow"),
                 )
             except Exception:  # noqa: BLE001 - metrics must never break a request
                 log.warning("metrics: middleware record failed", exc_info=True)
+
+
+# Scraped or probed every few seconds by Prometheus / the healthcheck: pure
+# noise in a log meant for reading traffic.
+ACCESS_LOG_QUIET_ROUTES = frozenset({"/metrics", "/healthz"})
+
+# Notes (app/core/access_log.py) in the order they are printed; anything else
+# follows alphabetically.
+_NOTE_ORDER = (
+    "auth", "result", "reason", "who", "sub", "groups", "tier", "stale", "key",
+    "token_cache", "option", "device", "query", "seqs", "hits", "match",
+)
+_MAX_VALUE = 200
+
+
+def _fmt(value) -> str:  # noqa: ANN001
+    """One log-safe token. Paths and claim values are caller-influenced, so
+    anything that could break `key=value` parsing or start a new line (spaces,
+    quotes, control or non-ASCII characters) is JSON-quoted and escaped."""
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    if isinstance(value, (frozenset, set, list, tuple)):
+        value = ",".join(sorted(str(v) for v in value))
+    text = str(value)
+    if len(text) > _MAX_VALUE:
+        text = text[:_MAX_VALUE] + "..."
+    if text and text.isascii() and text.isprintable() and not any(c in text for c in ' "'):
+        return text
+    return json.dumps(text)
+
+
+def access_line(scope, status: int, seconds: float) -> str | None:  # noqa: ANN001
+    """The access log line for a finished request, or None for a quiet route."""
+    route = _route_label(scope)
+    if route in ACCESS_LOG_QUIET_ROUTES:
+        return None
+    client = scope.get("client")
+    parts = [
+        _fmt(scope.get("method", "UNKNOWN")),
+        _fmt(scope.get("path") or "-"),  # never the query string
+        f"route={_fmt(route)}",
+        f"status={status}",
+        f"ms={seconds * 1000:.1f}",
+        f"ip={_fmt(client[0]) if client else '-'}",
+    ]
+    state = scope.get("state")
+    notes = state.get(STATE_KEY) if isinstance(state, dict) else None
+    if isinstance(notes, dict):
+        for k in (*_NOTE_ORDER, *sorted(set(notes) - set(_NOTE_ORDER))):
+            v = notes.get(k)
+            # Absent, False and empty are left out; 0 is a value (tier=0).
+            if v is None or v is False or (not isinstance(v, (int, float)) and not v):
+                continue
+            parts.append(f"{k}={_fmt(v)}")
+    return " ".join(parts)
+
+
+class AccessLogMiddleware:
+    """One `af3cache.access` line per HTTP request: method, path, route,
+    status, duration, client address, plus whatever the layers below noted
+    about who called and what happened (see app/core/access_log.py and
+    docs/auth.md "Access log"). Replaces uvicorn's own access lines."""
+
+    def __init__(self, app):  # noqa: ANN001 - ASGI app callable
+        self.app = app
+
+    async def __call__(self, scope, receive, send):  # noqa: ANN001
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        start = time.perf_counter()
+        status = 500  # nothing sent before an exception: see MetricsMiddleware
+
+        async def send_wrapper(message):  # noqa: ANN001
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        finally:
+            try:
+                line = access_line(scope, status, time.perf_counter() - start)
+                if line is not None:
+                    access_log.info("%s", line)
+            except Exception:  # noqa: BLE001 - logging must never break a request
+                log.warning("access log: middleware failed", exc_info=True)

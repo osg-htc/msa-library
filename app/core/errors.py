@@ -12,10 +12,61 @@ class AppError(Exception):
     status_code = 500
     code = "internal_error"
 
-    def __init__(self, message: str, *, extra: dict | None = None):
+    def __init__(
+        self,
+        message: str,
+        *,
+        extra: dict | None = None,
+        headers: dict[str, str] | None = None,
+    ):
         super().__init__(message)
         self.message = message
         self.extra = extra or {}
+        self.headers = headers or {}
+
+    def body(self) -> dict:
+        """The response envelope; also written in-band by the device-flow stream."""
+        out = {"code": self.code, "message": self.message}
+        out.update(self.extra)
+        return {"error": out}
+
+
+class Unauthenticated(AppError):
+    """No usable credential: missing, rejected by the identity provider, or
+    expired. A job re-reads its sandbox token file and retries."""
+
+    status_code = 401
+    code = "unauthenticated"
+
+
+class Forbidden(AppError):
+    """Valid identity, but no access tier of the route is satisfied. `extra`
+    carries the enrollment flow. Retrying does not help."""
+
+    status_code = 403
+    code = "forbidden"
+
+
+class RateLimited(AppError):
+    status_code = 429
+    code = "rate_limited"
+
+
+class LoginUnavailable(AppError):
+    """The identity provider refused this service's own client, so no device
+    login can be started. A deployment fault; the caller cannot fix it."""
+
+    status_code = 503
+    code = "login_unavailable"
+
+
+class IdpUnavailable(AppError):
+    """The token could not be verified because the identity provider is
+    unreachable. Distinct from 401 so clients can tell an outage from a bad
+    token."""
+
+    status_code = 503
+    code = "idp_unavailable"
 
 
 class UploadTooLarge(AppError):
@@ -161,7 +212,6 @@ def register_exception_handlers(app: FastAPI) -> None:
         # osdf_unavailable or token_issuance_failed was completely invisible,
         # visible only as a status code in uvicorn's access log.
         record_app_error(exc.code)
-        body = {"code": exc.code, "message": exc.message}
-        if exc.extra:
-            body.update(exc.extra)
-        return JSONResponse(status_code=exc.status_code, content={"error": body})
+        return JSONResponse(
+            status_code=exc.status_code, content=exc.body(), headers=exc.headers or None
+        )

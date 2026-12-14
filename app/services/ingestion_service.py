@@ -166,7 +166,24 @@ class IngestionService:
             return _Resolved(sequence_hash(norm, already_normalized=True), len(norm))
         return _Resolved(req.seq_hash or "", req.seq_length or 0)
 
-    async def request_upload(self, req: UploadRequest) -> UploadRequestResponse:
+    async def request_upload(
+        self,
+        req: UploadRequest,
+        *,
+        verified_requester: str | None = None,
+        publish_source: str | None = None,
+    ) -> UploadRequestResponse:
+        """Issue a write token for a community upload.
+
+        `verified_requester` / `publish_source` come from the API layer's
+        authenticated caller, never from the request body. When
+        `verified_requester` is given it replaces the self-declared
+        `req.requester` everywhere (token subject, msa_ingestions.requester).
+        `publish_source` is stored on a NEW ingestion row as
+        msa_ingestions.publish_source; the publish-time trigger (migration
+        0018) publishes the entry under that source if it exists and is
+        enabled. None = publish under the requested (community) source.
+        """
         eff = await self.settings_service.effective()
 
         # (1) refuse to even mint a write token for an oversize object
@@ -187,7 +204,17 @@ class IngestionService:
             raise SourceNotEnabled(f"source {req.source!r} is not enabled")
 
         r = self._resolve(req)
-        subject = req.requester or "af3-cache-job"
+        if verified_requester is not None:
+            requester: str | None = verified_requester
+            if req.requester and req.requester != verified_requester:
+                log.info(
+                    "upload-request body requester %r ignored; using verified "
+                    "identity %r",
+                    req.requester, verified_requester,
+                )
+        else:
+            requester = req.requester
+        subject = requester or "af3-cache-job"
 
         # (3) reject-unless-stale: a LIVE (active, non-idle) entry for this exact
         # (seq_hash, source, db_version) means "already cached" — tell the job to
@@ -267,7 +294,9 @@ class IngestionService:
         )
 
         if existing is not None:
-            # idempotent re-request: refresh the token on the existing row
+            # idempotent re-request: refresh the token on the existing row.
+            # Like `requester`, `publish_source` is NOT overwritten: the row
+            # keeps what the caller that created it was entitled to.
             await self.session.execute(
                 text(
                     """
@@ -296,10 +325,11 @@ class IngestionService:
                                declared_size_bytes, declared_sha256, osdf_uri,
                                namespace,
                                token_ref, token_claim_jti, token_expires_at,
-                               requester)
+                               requester, publish_source)
                             values
                               (:id, 'pending', :h, :len, :mt, :src, :dv, :rseq,
-                               :sz, :sha, :uri, :ns, :ref, :jti, :exp, :req)
+                               :sz, :sha, :uri, :ns, :ref, :jti, :exp, :req,
+                               :pub)
                             """
                         ),
                         {
@@ -321,12 +351,14 @@ class IngestionService:
                             "ref": issued.token_ref,
                             "jti": issued.claim_jti,
                             "exp": issued.expires_at,
-                            "req": req.requester,
+                            "req": requester,
+                            "pub": publish_source,
                         },
                     )
             except IntegrityError:
                 # lost a concurrent race for the same (seq_hash, source,
-                # db_version) in-flight: adopt the winner's row + object.
+                # db_version) in-flight: adopt the winner's row + object
+                # (its requester and publish_source stay the winner's).
                 won = (
                     await self.session.execute(
                         text(
@@ -854,7 +886,9 @@ class IngestionService:
                        "db_version": req.db_version},
             )
 
-        # 4. insert ingestion row. Admin asserts the file exists (or will exist,
+        # 4. insert ingestion row (publish_source stays NULL: an admin ingest
+        #    names its source explicitly, there is nothing to flip). Admin
+        #    asserts the file exists (or will exist,
         #    with skip_verify) at osdf_uri; no real token is issued, so token_*
         #    are sentinel values (jti NULL, expires_at now()). When the caller
         #    omitted osdf_uri we mint it here, after the id — the row id IS the

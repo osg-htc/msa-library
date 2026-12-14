@@ -1306,7 +1306,7 @@ async def test_exporter_in_flight_claims_query_runs(client, db_session):
     }
 
 
-# --- migration 0018 ----------------------------------------------------------
+# --- migration 0021 ----------------------------------------------------------
 
 
 async def test_migration_table_is_unlogged_with_rls(db_session):

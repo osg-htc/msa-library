@@ -185,7 +185,7 @@ class MsaIngestion(Base):
     )
     owner_issuer: Mapped[str | None] = mapped_column(Text)
     owner_sub: Mapped[str | None] = mapped_column(Text)
-    # The msa_in_flight_claims.id this upload request closed (0018). No FK:
+    # The msa_in_flight_claims.id this upload request closed (0021). No FK:
     # the claim row is deleted at close-out.
     in_flight_claim_id: Mapped[str | None] = mapped_column(UUID(as_uuid=False))
     reject_reason: Mapped[str | None] = mapped_column(Text)
@@ -201,7 +201,7 @@ class MsaIngestion(Base):
 
 
 class MsaInFlightClaim(Base):
-    """Best-effort "an alignment is being computed" claim (UNLOGGED, 0018).
+    """Best-effort "an alignment is being computed" claim (UNLOGGED, 0021).
     All access is raw SQL in app/services/in_flight_service.py; mapped here
     only to mirror the schema. `id` is the claimant's secret."""
 

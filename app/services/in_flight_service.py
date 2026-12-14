@@ -131,7 +131,7 @@ select {_REDACTED_COLS}
  order by started_at
 """
 
-# Touches only un-indexed columns, so it stays a HOT update (see 0018).
+# Touches only un-indexed columns, so it stays a HOT update (see 0021).
 _HEARTBEAT_SQL = """
 update public.msa_in_flight_claims
    set last_heartbeat_at = now(),
@@ -157,7 +157,7 @@ returning extract(epoch from now() - started_at)::float8 as age_seconds
 
 # Durable link from the ingestion to the claim it closed. Runs in the same
 # savepoint as _CLOSE_SQL, and only when a claim was actually deleted, so the
-# ingestion INSERT itself never depends on this feature (or on 0018).
+# ingestion INSERT itself never depends on this feature (or on 0021).
 _LINK_INGESTION_SQL = """
 update public.msa_ingestions
    set in_flight_claim_id = cast(:id as uuid)

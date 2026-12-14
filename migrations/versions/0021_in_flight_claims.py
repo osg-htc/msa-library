@@ -44,8 +44,14 @@ queues behind any in-progress writer, hence the lock_timeout. The migration is
 purely additive: the previous api image runs unchanged against the new schema,
 so it can be applied while the api is up.
 
-Revision ID: 0018
-Revises: 0017
+Idempotent on purpose (`if not exists`): this revision was first deployed as
+"0018" on one instance, before it was renumbered behind the publish-source,
+visibility and browse-index revisions. That database already has the table and
+the column; after it is re-stamped (redeploy.md, "Re-stamping a database that
+ran in-flight claims as 0018") this upgrade is a no-op there.
+
+Revision ID: 0021
+Revises: 0020
 Create Date: 2026-11-20
 """
 
@@ -53,15 +59,15 @@ from __future__ import annotations
 
 from alembic import op
 
-revision: str = "0018"
-down_revision: str | None = "0017"
+revision: str = "0021"
+down_revision: str | None = "0020"
 branch_labels = None
 depends_on = None
 
 UPGRADE_STATEMENTS: list[str] = [
     "set local lock_timeout = '10s'",
     """
-    create unlogged table public.msa_in_flight_claims (
+    create unlogged table if not exists public.msa_in_flight_claims (
         id                        uuid primary key default gen_random_uuid(),
         seq_hash                  text not null
                                   check (seq_hash ~ '^[0-9a-f]{64}$'),
@@ -81,7 +87,7 @@ UPGRADE_STATEMENTS: list[str] = [
         autovacuum_analyze_scale_factor = 0.05
     )
     """,
-    "create index msa_in_flight_claims_seq_hash_idx "
+    "create index if not exists msa_in_flight_claims_seq_hash_idx "
     "on public.msa_in_flight_claims (seq_hash)",
     "alter table public.msa_in_flight_claims enable row level security",
     """
@@ -90,7 +96,7 @@ UPGRADE_STATEMENTS: list[str] = [
       'UNLOGGED: emptied by crash recovery. id is a secret known only to the '
       'claimant; never expose it, requester or job_id on public routes.'
     """,
-    "alter table public.msa_ingestions add column in_flight_claim_id uuid",
+    "alter table public.msa_ingestions add column if not exists in_flight_claim_id uuid",
     """
     comment on column public.msa_ingestions.in_flight_claim_id is
       'The msa_in_flight_claims.id this upload request closed (NULL if it '

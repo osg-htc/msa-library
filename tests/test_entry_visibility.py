@@ -200,7 +200,9 @@ async def test_private_entry_is_returned_to_its_owner_only(
     r = await client.post(
         "/v1/query", json={"seq_hashes": [sequence_hash(SEQ)]}, headers=people.bob
     )
-    assert r.json()["results"][0] == {"seq_hash": sequence_hash(SEQ), "found": False, "hits": []}
+    assert r.json()["results"][0] == {
+        "seq_hash": sequence_hash(SEQ), "found": False, "hits": [], "in_flight": [],
+    }
 
 
 async def test_private_and_public_copies_of_one_sequence_coexist(
@@ -267,7 +269,9 @@ async def test_private_sequence_is_never_a_neighbour_hit(
     await _upload(client, osdf_stub, people.alice, sequence=NEIGHBOUR, visibility="private")
     sim_stub.hits = [hit(sequence_hash(NEIGHBOUR))]
     r = await _query(client, people.bob, path="/v2/query", similarity_search=True)
-    assert r.json()["results"][0] == {"seq_hash": sequence_hash(SEQ), "found": False, "hits": []}
+    assert r.json()["results"][0] == {
+        "seq_hash": sequence_hash(SEQ), "found": False, "hits": [], "in_flight": [],
+    }
 
 
 async def test_similarity_index_dumps_exclude_private_sequences(

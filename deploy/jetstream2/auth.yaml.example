@@ -124,6 +124,22 @@ routes:
         credentials: [bearer, device, api_key]   # drop api_key to end the migration window
         stale_claims: allow
 
+  # In-flight claims ("someone is computing this alignment"). Same callers as
+  # the uploads entry above, but the callers are batch jobs and the feature is
+  # best-effort, so a request without a credential is refused (401) and never
+  # held open for a device login. Admin views live under /v1/admin/in-flight/*.
+  - match: {path: "/v1/in-flight/**"}
+    on_no_credential: reject
+    on_idp_unavailable: 503
+    on_forbidden:
+      - who: [enrolled_inactive]
+        enrollment: inactive
+      - enrollment: member
+    tiers:
+      - who: [users]
+        credentials: [bearer, api_key]   # drop api_key together with the uploads entry
+        stale_claims: allow
+
   # Browse / text-search entries. Same standing as /v1/query: members
   # unlimited, anonymous callers allowed but rate-limited by IP. A signed-in
   # caller additionally gets their own private entries. MUST stay above the

@@ -252,7 +252,7 @@ returns `in_flight: []` and the upload proceeds. The claim endpoints
 soft-fail the same way (200 with a null id, `active: false`, 204), and an
 unknown or malformed `in_flight_claim_id` on an upload request is ignored.
 Clients must likewise treat any failure of these calls as non-fatal and carry
-on. The table is `UNLOGGED` (migration 0018): a Postgres crash empties it, at
+on. The table is `UNLOGGED` (migration 0021): a Postgres crash empties it, at
 the price of some duplicate computation. `IN_FLIGHT_ENABLED=false` switches
 the whole feature off.
 
@@ -347,7 +347,7 @@ docker compose up -d                                    # Postgres 16
 cp .env.example .env                                    # tweak as needed
 cp deploy/jetstream2/auth.yaml.example auth.yaml        # mandatory access policy (enabled: false)
 uv sync
-uv run alembic upgrade head                             # migrations 0001..0018
+uv run alembic upgrade head                             # migrations 0001..0021
 uv run uvicorn app.main:app --reload
 ```
 

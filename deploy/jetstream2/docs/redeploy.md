@@ -275,7 +275,7 @@ docker compose -f docker-compose.prod.yml ps                          # wait for
 ```bash
 docker compose -f docker-compose.prod.yml --profile tools run --rm migrate
 docker compose -f docker-compose.prod.yml --profile tools run --rm \
-  --entrypoint 'alembic current' migrate            # -> 0018 (head)
+  --entrypoint 'alembic current' migrate            # -> 0021 (head)
 ```
 
 `migrate` builds the app image, which downloads the pinned pelican release, so
@@ -334,7 +334,7 @@ union all select 'alembic',       max(version_num) from alembic_version;"
 
 `cache_entries` must be non-zero (a populated `msa_sequences` with an empty
 `msa_cache_entries` means every query returns `found:false`) and `alembic` must
-read `0018`.
+read `0021`.
 
 ## Phase 7 — API, DB console, edge
 
@@ -516,7 +516,7 @@ and the exporter's `af3cache_inflight_ingestions_count{age}` (alerts
 A job posts a claim (`POST /v1/in-flight/claims`) before it starts computing an
 MSA; query results list the open claims per sequence so other jobs can wait
 instead of recomputing; the claim is deleted when the job requests its upload.
-Rows live in `public.msa_in_flight_claims` (migration 0018). Not to be confused
+Rows live in `public.msa_in_flight_claims` (migration 0021). Not to be confused
 with the "in-flight *ingestions*" above (`pending`/`uploaded` rows of
 `msa_ingestions`, metric `af3cache_inflight_ingestions_count`) — different
 table, different metric (`af3cache_in_flight_claims_count`).
@@ -712,7 +712,7 @@ Setup, once per instance:
    CREATE POLICY exporter_read_reclass_jobs ON public.reclass_jobs
      FOR SELECT TO af3_exporter USING (true);
    ```
-   and for `msa_in_flight_claims` (migration 0018; the
+   and for `msa_in_flight_claims` (migration 0021; the
    `af3cache_in_flight_claims` query — without the pair the
    `af3cache_in_flight_claims_count` series is simply absent). Run it after the
    migration, before recreating the exporter:
@@ -1253,6 +1253,52 @@ Deploy and rollback steps, and what changes for hand-written SQL, are in
 
 ---
 
+## Migration 0021 (in-flight claims)
+
+Additive (one `UNLOGGED` table, one nullable column on `msa_ingestions`), so
+it can be applied with the api up. The api needs a `/v1/in-flight/**` entry
+in its `auth.yaml` (copy it from `auth.yaml.example`): without one it refuses
+to start, as for any route the policy does not cover.
+
+### Re-stamping a database that ran in-flight claims as 0018
+
+In-flight claims were first deployed, from their own branch, as revision
+`0018`. That number now belongs to the publish-source migration, and in-flight
+claims are `0021`. A database from that deployment says `0018` in
+`alembic_version` while holding the *wrong* 0018: a plain `migrate` would skip
+the real 0018 and run 0019 against a schema that lacks
+`msa_ingestions.publish_source`.
+
+Tell which database you have:
+
+```sql
+select version_num from alembic_version;
+select to_regclass('public.msa_in_flight_claims') is not null as has_claims,
+       exists (select 1 from information_schema.columns
+               where table_name = 'msa_ingestions'
+                 and column_name = 'publish_source') as has_publish_source;
+```
+
+`has_publish_source = true`: nothing to do, run `migrate` as usual.
+`0018` with `has_claims = true` and `has_publish_source = false`: re-stamp
+**before** the first `migrate` with the new image, api stopped, after a backup
+(`helpers/backup.sh`):
+
+```bash
+docker compose -f docker-compose.prod.yml --profile tools run --rm \
+  --entrypoint 'alembic stamp 0017' migrate
+docker compose -f docker-compose.prod.yml --profile tools run --rm migrate
+docker compose -f docker-compose.prod.yml --profile tools run --rm \
+  --entrypoint 'alembic current' migrate            # -> 0021 (head)
+```
+
+`migrate` then applies 0018 to 0020 for real; 0021 is written with
+`if not exists` and leaves the existing table, its open claims and the column
+untouched. 0018 changes who publishes as OSG-Generated: read
+[First deploy (migration 0018)](#first-deploy-migration-0018) first.
+
+---
+
 ## Updating an instance afterwards
 
 ```bash
@@ -1333,7 +1379,7 @@ disagree with this file, this file is right.
   Exosphere mounts the volume at `/media/volume/<name>` and `/mnt/pgdata` is a
   symlink to it. `restart_procedures.md`'s claim that `/mnt/pgdata` is
   "`/etc/fstab`-mounted" is likewise wrong.
-- **Alembic head** is `0018`, not `0008`.
+- **Alembic head** is `0021`, not `0008`.
 - **Code delivery**: `README-phase2.md` §1 documents an rsync from a Mac. That
   predates the git repo; use `git clone` / `git pull`.
 - **`osdf_namespace_template`**: the code default is

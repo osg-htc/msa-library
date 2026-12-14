@@ -1,4 +1,5 @@
-"""In-flight claim endpoints (same dual auth as /v1/uploads/*).
+"""In-flight claim endpoints. Access policy is the `/v1/in-flight/**` entry in
+auth.yaml (same callers as /v1/uploads/*, but never a device login).
 
 POST   /v1/in-flight/claims                 -> in_flight_claim_id (+ other open claims)
 POST   /v1/in-flight/claims/{id}/heartbeat  -> extend the claim's expiry
@@ -18,7 +19,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Response
 
-from app.core.security import require_upload_auth
+from app.auth.device_route import PolicyRoute
 from app.schemas.in_flight import (
     ClaimRequest,
     ClaimResponse,
@@ -28,11 +29,7 @@ from app.schemas.in_flight import (
 from app.services.deps import get_in_flight_service
 from app.services.in_flight_service import InFlightService
 
-router = APIRouter(
-    prefix="/v1/in-flight",
-    tags=["in-flight"],
-    dependencies=[Depends(require_upload_auth)],
-)
+router = APIRouter(prefix="/v1/in-flight", tags=["in-flight"], route_class=PolicyRoute)
 
 
 @router.post("/claims", response_model=ClaimResponse)

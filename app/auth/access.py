@@ -101,6 +101,7 @@ _api_key_scheme = APIKeyHeader(
 # auth.yaml says `enabled: false`, and as the floor in monitor mode.
 LEGACY_GATES: tuple[tuple[str, str], ...] = (
     ("/v1/uploads/", API_KEY),
+    ("/v1/in-flight/", API_KEY),
     ("/v1/admin/", ADMIN_KEY),
 )
 

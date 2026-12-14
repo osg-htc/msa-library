@@ -38,6 +38,14 @@ tok.en
 namespaces.yaml
 deploy/jetstream2/namespaces.yaml
 
+# Inbound access policy (CILogon client ID + client SECRET, group rules, route
+# tiers). The real file is per-deployment; only the .example template is
+# committed.
+auth.yaml
+deploy/jetstream2/auth.yaml
+# ...and its rollback copies (auth.yaml.pre-<change>) hold the same secret
+auth.yaml.*
+
 # ...but the committed templates are not secrets
 !*.example
 

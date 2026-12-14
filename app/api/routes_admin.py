@@ -11,7 +11,8 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.security import require_admin_key
+from app.auth.access import CurrentPrincipal
+from app.auth.device_route import PolicyRoute
 from app.db.session import get_session
 from app.schemas.admin import (
     AdminConfig,
@@ -47,7 +48,7 @@ from app.services.namespace_capacity import NamespaceCapacityGate
 from app.services.settings_service import SettingsService
 
 router = APIRouter(
-    prefix="/v1/admin", tags=["admin"], dependencies=[Depends(require_admin_key)]
+    prefix="/v1/admin", tags=["admin"], route_class=PolicyRoute
 )
 
 
@@ -73,29 +74,31 @@ async def get_config(
 @router.put("/config", response_model=AdminConfig)
 async def update_config(
     body: AdminConfigUpdate,
+    principal: CurrentPrincipal,
     svc: SettingsService = Depends(get_settings_service),
 ) -> AdminConfig:
+    # Who changed it: the verified identity for token callers, the literal
+    # "admin" for the shared admin key (which identifies nobody).
+    by = principal.requester or "admin"
     if body.max_upload_size_bytes is not None:
         await svc.set(
-            "max_upload_size_bytes", str(body.max_upload_size_bytes), "admin"
+            "max_upload_size_bytes", str(body.max_upload_size_bytes), by
         )
     if body.token_ttl_seconds is not None:
-        await svc.set("token_ttl_seconds", str(body.token_ttl_seconds), "admin")
+        await svc.set("token_ttl_seconds", str(body.token_ttl_seconds), by)
     if body.osdf_namespace_template is not None:
         await svc.set(
-            "osdf_namespace_template", body.osdf_namespace_template, "admin"
+            "osdf_namespace_template", body.osdf_namespace_template, by
         )
     if body.reap_grace_hours is not None:
-        await svc.set("reap_grace_hours", str(body.reap_grace_hours), "admin")
+        await svc.set("reap_grace_hours", str(body.reap_grace_hours), by)
     if body.in_flight_max_age_hours is not None:
-        await svc.set(
-            "in_flight_max_age_hours", str(body.in_flight_max_age_hours), "admin"
-        )
+        await svc.set("in_flight_max_age_hours", str(body.in_flight_max_age_hours), by)
     if body.in_flight_heartbeat_timeout_minutes is not None:
         await svc.set(
             "in_flight_heartbeat_timeout_minutes",
             str(body.in_flight_heartbeat_timeout_minutes),
-            "admin",
+            by,
         )
     return await _current(svc)
 

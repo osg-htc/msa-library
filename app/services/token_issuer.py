@@ -36,7 +36,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 from urllib.parse import urlparse
 
 import jwt
@@ -65,10 +65,20 @@ class IssuedToken:
     claim_jti: str | None
 
 
+# What a token lets its bearer do with the ONE object it is scoped to.
+# "write" is the upload token (create, never overwrite); "read" is the
+# single-object read token for a private entry. Both come out of the same
+# issuer, key and scope path: there is one signing mechanism.
+TokenAccess = Literal["write", "read"]
+_SCOPE_VERB: dict[str, str] = {"write": "storage.create", "read": "storage.read"}
+_PELICAN_FLAG: dict[str, str] = {"write": "--write", "read": "--read"}
+
+
 class TokenIssuer(abc.ABC):
     @abc.abstractmethod
     async def issue(
-        self, *, subject: str, object_uri: str, ttl_seconds: int
+        self, *, subject: str, object_uri: str, ttl_seconds: int,
+        access: TokenAccess = "write",
     ) -> IssuedToken: ...
 
 
@@ -98,7 +108,8 @@ class StubTokenIssuer(TokenIssuer):
     """Deterministic, unsigned — for tests of non-token logic. No JWKS."""
 
     async def issue(
-        self, *, subject: str, object_uri: str, ttl_seconds: int
+        self, *, subject: str, object_uri: str, ttl_seconds: int,
+        access: TokenAccess = "write",
     ) -> IssuedToken:
         ref = uuid.uuid4().hex
         exp = datetime.now(UTC) + timedelta(seconds=ttl_seconds)
@@ -118,6 +129,7 @@ def _pelican_argv(
     private_key: str,
     scope_path: str,
     ttl_seconds: int,
+    access: TokenAccess = "write",
 ) -> list[str]:
     """The `pelican token create` invocation, shared by the real + dryrun issuers
     so the simulated log matches what production runs.
@@ -130,7 +142,7 @@ def _pelican_argv(
     `inprocess` issuer exists.
     """
     return [
-        binary, "token", "create", object_uri, "--write",
+        binary, "token", "create", object_uri, _PELICAN_FLAG[access],
         "--issuer", issuer, "-k", private_key,
         "--scope-path", scope_path, "--lifetime", str(ttl_seconds),
     ]
@@ -181,7 +193,8 @@ class LoggingDryRunTokenIssuer(TokenIssuer):
             self.namespaces = EMPTY_REGISTRY
 
     async def issue(
-        self, *, subject: str, object_uri: str, ttl_seconds: int
+        self, *, subject: str, object_uri: str, ttl_seconds: int,
+        access: TokenAccess = "write",
     ) -> IssuedToken:
         hit = self.namespaces.resolve(object_uri)
         if hit is not None:
@@ -194,7 +207,7 @@ class LoggingDryRunTokenIssuer(TokenIssuer):
             )
         argv = _pelican_argv(
             self.binary, object_uri, issuer=issuer, private_key=key,
-            scope_path=scope_path, ttl_seconds=ttl_seconds,
+            scope_path=scope_path, ttl_seconds=ttl_seconds, access=access,
         )
         log.info("SIMULATE token issuance — would run: %s", " ".join(argv))
         ref = uuid.uuid4().hex
@@ -234,7 +247,8 @@ class PelicanCliTokenIssuer(TokenIssuer):
         )
 
     async def issue(
-        self, *, subject: str, object_uri: str, ttl_seconds: int
+        self, *, subject: str, object_uri: str, ttl_seconds: int,
+        access: TokenAccess = "write",
     ) -> IssuedToken:
         # `pelican token create` has no timeout and no retry. If this stops
         # succeeding no OSPool job can upload anything, while /healthz keeps
@@ -257,7 +271,7 @@ class PelicanCliTokenIssuer(TokenIssuer):
         argv = _pelican_argv(
             self.binary, object_uri, issuer=entry.issuer,
             private_key=entry.private_key, scope_path=scope_path,
-            ttl_seconds=ttl_seconds,
+            ttl_seconds=ttl_seconds, access=access,
         )
         log.debug("token issue: namespace=%s argv=%s", ns, _redacted(argv))
         out_path = os.path.join(
@@ -362,7 +376,8 @@ class LocalSigningTokenIssuer(TokenIssuer):
         return rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
     async def issue(
-        self, *, subject: str, object_uri: str, ttl_seconds: int
+        self, *, subject: str, object_uri: str, ttl_seconds: int,
+        access: TokenAccess = "write",
     ) -> IssuedToken:
         now = datetime.now(UTC)
         exp = now + timedelta(seconds=ttl_seconds)
@@ -373,7 +388,10 @@ class LocalSigningTokenIssuer(TokenIssuer):
             "iss": self._iss,
             "sub": subject,
             "aud": self._aud,
-            "scope": f"storage.create:{p} storage.modify:{p}",
+            "scope": (
+                f"storage.read:{p}" if access == "read"
+                else f"storage.create:{p} storage.modify:{p}"
+            ),
             "jti": jti,
             "iat": int(now.timestamp()),
             "nbf": int(now.timestamp()),
@@ -521,7 +539,8 @@ class InProcessTokenIssuer(TokenIssuer):
         return sk.kid if sk else None
 
     async def issue(
-        self, *, subject: str, object_uri: str, ttl_seconds: int
+        self, *, subject: str, object_uri: str, ttl_seconds: int,
+        access: TokenAccess = "write",
     ) -> IssuedToken:
         _t0 = time.monotonic()
         hit = self.namespaces.resolve(object_uri)
@@ -548,7 +567,7 @@ class InProcessTokenIssuer(TokenIssuer):
             "nbf": now,
             "iss": entry.issuer,
             "jti": jti,
-            "scope": f"storage.create:{scope_path}",
+            "scope": f"{_SCOPE_VERB[access]}:{scope_path}",
             "sub": PELICAN_SUBJECT,
             "wlcg.ver": "1.0",
         }

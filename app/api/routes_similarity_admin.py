@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends
 
-from app.core.security import require_admin_key
+from app.auth.device_route import PolicyRoute
 from app.schemas.admin import (
     SimilarityBuildResponse,
     SimilarityManifestInfo,
@@ -25,7 +25,7 @@ from app.services.similarity.service import BuildOutcome, SimilarityService
 router = APIRouter(
     prefix="/v1/admin/similarity",
     tags=["admin"],
-    dependencies=[Depends(require_admin_key)],
+    route_class=PolicyRoute,
 )
 
 

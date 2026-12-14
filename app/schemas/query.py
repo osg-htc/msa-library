@@ -8,6 +8,8 @@ explicit, machine-checkable signal: HTTP 200 with `found=false` and an empty
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, Field, model_validator
 
 from app.core.hashing import is_valid_seq_hash
@@ -47,6 +49,22 @@ class QueryHit(BaseModel):
     a3m_sha256: str | None = None
     n_sequences: int | None = None
     seq_length: int | None = None
+    visibility: Literal["public", "private"] = Field(
+        default="public",
+        description=(
+            "'public': every caller gets this hit. 'private': only its owner "
+            "does (the caller, identified by their CILogon token). Callers "
+            "without a user identity (anonymous, API key) only ever see "
+            "'public' hits."
+        ),
+    )
+    entry_id: str | None = Field(
+        default=None,
+        description=(
+            "Opaque id of the cache entry, for the /v1/entries/{entry_id} "
+            "endpoints. Stable for the life of the entry."
+        ),
+    )
 
 
 class QuerySeqResult(BaseModel):
@@ -61,5 +79,20 @@ class QuerySeqResult(BaseModel):
     in_flight: list[InFlightClaim] = Field(default_factory=list)
 
 
+class AccessNotice(BaseModel):
+    """Non-blocking pointer attached to answers served through an anonymous
+    access tier (auth.yaml `anonymous_hint`): where to sign in or enrol."""
+
+    message: str
+    url: str
+
+
+def _absent(v: object) -> bool:
+    return v is None
+
+
 class QueryResponse(BaseModel):
     results: list[QuerySeqResult]
+    # Present only on anonymous-tier answers; the key is omitted (not null)
+    # for everyone else, so authenticated callers see the body unchanged.
+    notice: AccessNotice | None = Field(default=None, exclude_if=_absent)

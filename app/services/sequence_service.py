@@ -1,8 +1,13 @@
 """Sequence lookup + idempotent get-or-create.
 
-Reads go through the `msa_cache_lookup` VIEW (exactly as the existing client
-does), joined to `msa_sources` only to honor the `enabled` flag, so community-
+Reads join msa_sequences + msa_cache_entries directly (the same join the
+legacy `msa_cache_lookup` view makes; that view is public-entries-only since
+migration 0019), plus `msa_sources` to honor the `enabled` flag, so community-
 contributed entries surface identically to OSG/GDM/etc.
+
+Which entries a caller gets is decided by entry_access.readable_sql for the
+`viewer` passed to lookup(): public entries, plus the viewer's own private
+ones. The default viewer has no identity and sees public entries only.
 """
 
 from __future__ import annotations
@@ -14,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.hashing import normalize_sequence, sequence_hash
+from app.services.entry_access import NO_VIEWER, Viewer, readable_sql
 
 
 @dataclass(frozen=True)
@@ -30,29 +36,39 @@ class LookupRow:
     n_sequences: int | None
     species: str
     query_name: str
+    visibility: str = "public"
+    entry_id: str | None = None
 
 
 # Returns ALL enabled sources for the sequence(s) that are active and not idle.
 # The server does NO source preference/selection — the calling job decides which
 # hit to pull (and which db_version it wants). Idle filtering is applied here
 # defensively even between sweeps so an idle entry is never served.
+# Ordered by entry id (oldest first) so the hit order for a sequence is stable;
+# it used to be whatever the planner produced.
 _LOOKUP_SQL = """
-    select v.seq_hash, v.sequence, v.seq_length, v.molecule_type,
-           v.source, v.osdf_uri, v.db_version,
-           v.a3m_size_bytes, v.a3m_sha256, v.n_sequences,
-           v.species, v.query_name
-    from public.msa_cache_lookup v
-    join public.msa_sources s on s.name = v.source
-    where v.seq_hash in :hashes
-      and v.status = 'active'
+    select sq.seq_hash, sq.sequence, sq.seq_length, sq.molecule_type,
+           e.source, e.osdf_uri, e.db_version,
+           e.a3m_size_bytes, e.a3m_sha256, e.n_sequences,
+           e.species, e.query_name,
+           e.visibility, e.entry_id::text as entry_id
+    from public.msa_sequences sq
+    join public.msa_cache_entries e on e.sequence_id = sq.id
+    join public.msa_sources s on s.name = e.source
+    where sq.seq_hash in :hashes
+      and e.status = 'active'
       and (s.idle_ttl_days is null
-           or v.last_accessed_at > now() - make_interval(days => s.idle_ttl_days))
+           or e.last_accessed_at > now() - make_interval(days => s.idle_ttl_days))
+      and {readable}
       {enabled_clause}
       {source_clause}
+    order by e.id
 """
 
 # Coarsened access-bump: only refresh entries whose last_accessed_at is older
 # than the configured granularity, bounding write amplification on hot reads.
+# Restricted to what the viewer may read: someone else's query for the same
+# sequence must not keep a private entry alive under idle eviction.
 _BUMP_SQL = """
     update public.msa_cache_entries e
        set last_accessed_at = now()
@@ -61,6 +77,7 @@ _BUMP_SQL = """
        and sq.seq_hash in :hashes
        and e.status = 'active'
        and e.last_accessed_at < now() - make_interval(secs => :gran)
+       and {readable}
        {source_clause}
 """
 
@@ -75,35 +92,46 @@ class SequenceService:
         sources: list[str] | None = None,
         *,
         enabled_only: bool = True,
+        viewer: Viewer = NO_VIEWER,
     ) -> list[LookupRow]:
+        """Active, non-idle entries for the hashes that `viewer` may read."""
         if not seq_hashes:
             return []
         enabled_clause = "and s.enabled = true" if enabled_only else ""
-        source_clause = "and v.source in :sources" if sources else ""
+        source_clause = "and e.source in :sources" if sources else ""
+        readable, viewer_binds = readable_sql("e", viewer)
         stmt = text(
             _LOOKUP_SQL.format(
-                enabled_clause=enabled_clause, source_clause=source_clause
+                enabled_clause=enabled_clause,
+                source_clause=source_clause,
+                readable=readable,
             )
         ).bindparams(bindparam("hashes", expanding=True))
-        params: dict[str, object] = {"hashes": list(set(seq_hashes))}
+        params: dict[str, object] = {"hashes": list(set(seq_hashes)), **viewer_binds}
         if sources:
             stmt = stmt.bindparams(bindparam("sources", expanding=True))
             params["sources"] = sources
         result = await self.session.execute(stmt, params)
         rows = [LookupRow(**dict(r._mapping)) for r in result]
         if rows:
-            await self._bump_access(params["hashes"], sources)
+            await self._bump_access(params["hashes"], sources, viewer)
         return rows
 
     async def _bump_access(
-        self, seq_hashes: list[str], sources: list[str] | None
+        self,
+        seq_hashes: list[str],
+        sources: list[str] | None,
+        viewer: Viewer = NO_VIEWER,
     ) -> None:
         gran = get_settings().access_bump_granularity_seconds
         source_clause = "and e.source in :sources" if sources else ""
+        readable, viewer_binds = readable_sql("e", viewer)
         stmt = text(
-            _BUMP_SQL.format(source_clause=source_clause)
+            _BUMP_SQL.format(source_clause=source_clause, readable=readable)
         ).bindparams(bindparam("hashes", expanding=True))
-        params: dict[str, object] = {"hashes": seq_hashes, "gran": gran}
+        params: dict[str, object] = {
+            "hashes": seq_hashes, "gran": gran, **viewer_binds,
+        }
         if sources:
             stmt = stmt.bindparams(bindparam("sources", expanding=True))
             params["sources"] = sources

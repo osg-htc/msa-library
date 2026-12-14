@@ -23,7 +23,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, model_validator
 
 from app.schemas.in_flight import InFlightClaim
-from app.schemas.query import QueryHit, QueryRequest
+from app.schemas.query import AccessNotice, QueryHit, QueryRequest, _absent
 from app.services.similarity.models import SimilarityHit
 
 
@@ -52,7 +52,8 @@ class SimilarityStats(BaseModel):
     target_length: int
     bitscore: float
     evalue: float
-    source_database: Literal["ephemeral", "nightly", "delta"]
+    # "private": the hit came from the caller's own private entries.
+    source_database: Literal["ephemeral", "nightly", "delta", "private"]
 
     @classmethod
     def from_hit(cls, hit: SimilarityHit) -> SimilarityStats:
@@ -81,3 +82,4 @@ class QuerySeqResultV2(BaseModel):
 
 class QueryResponseV2(BaseModel):
     results: list[QuerySeqResultV2]
+    notice: AccessNotice | None = Field(default=None, exclude_if=_absent)

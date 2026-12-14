@@ -23,28 +23,17 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+asyncpg://af3:af3@localhost:5432/af3cache"
 
     # Job auth: comma-separated set of accepted API keys (rotation-friendly).
-    # Kept during the JWT migration window — /v1/uploads/* accepts EITHER a
-    # valid API key OR a valid WLCG bearer token. Torn down once jobs migrate.
+    # These are the `api_key` / `admin_key` credential types in auth.yaml:
+    # accepted wherever a tier lists them, and the only gates when the policy
+    # is disabled.
     api_keys: str = "dev-key-change-me"
     admin_api_key: str | None = None
 
-    # Inbound WLCG-profile JWT (SciToken) auth for /v1/uploads/* (see
-    # app/core/scitokens.py). Static pinned key, no issuer discovery.
-    #   trusted_issuers            comma-separated `iss` allowlist (empty = deny)
-    #   token_bearer_audience      required `aud` value the token must carry
-    #   upload_required_scope      WLCG <action>:<path> the token must grant
-    #   jwt_allowed_algs           signature alg allowlist (ES256 only for now)
-    #   jwt_public_key_file        PEM or JWKS file; unset/unreadable = JWT off
-    #   jwt_clock_skew_seconds     symmetric drift tolerance (nbf/iat/exp)
-    #   jwt_allowed_past_exp_seconds  one-sided grace ACCEPTING tokens N seconds
-    #                              past a genuine exp (default 0 = strict)
-    trusted_issuers: str = ""
-    token_bearer_audience: str = "https://af3-library.osg-htc.org"
-    upload_required_scope: str = "write:/community-contributed"
-    jwt_allowed_algs: str = "ES256"
-    jwt_public_key_file: str | None = None
-    jwt_clock_skew_seconds: int = 60
-    jwt_allowed_past_exp_seconds: int = 0
+    # Inbound access policy (CILogon identity, group rules, per-route tiers,
+    # limits). MANDATORY and validated at app construction; `enabled: false`
+    # in the file gives the pre-OIDC behaviour. See app/core/auth_config.py and
+    # deploy/jetstream2/auth.yaml.example.
+    auth_config_file: str = "/etc/af3cache/auth.yaml"
 
     # Token issuer: inprocess (prod: sign the WLCG JWT in process with the
     # registry key) | pelican (prod fallback: `pelican token create`) | local
@@ -75,6 +64,10 @@ class Settings(BaseSettings):
     # How long the per-namespace usage snapshot (bytes on each store, for the
     # capacity gate) is cached in-process before it is re-queried.
     namespace_usage_ttl_seconds: int = 60
+    # How long GET /v1/stats reuses its library counts (public entries only,
+    # about 0.7 s to compute on 1.6M entries) before recomputing. 0 = never
+    # cache. The query counters on that route are always live.
+    stats_cache_seconds: int = 60
 
     # OSDF client (upload-complete fetch+verify, reaper object rm).
     osdf_client_impl: str = "pelican"  # pelican | dryrun | stub
@@ -258,15 +251,6 @@ class Settings(BaseSettings):
         if self.admin_api_key:
             return self.admin_api_key
         return next(iter(self.api_key_set), "")
-
-    @property
-    def trusted_issuer_set(self) -> set[str]:
-        return {i.strip() for i in self.trusted_issuers.split(",") if i.strip()}
-
-    @property
-    def jwt_allowed_alg_set(self) -> set[str]:
-        return {a.strip() for a in self.jwt_allowed_algs.split(",") if a.strip()}
-
 
 
 @lru_cache

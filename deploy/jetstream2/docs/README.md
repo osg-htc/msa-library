@@ -87,7 +87,7 @@ sources (community `idle_ttl_days=90`), settings incl `reap_grace_hours`,
 
 ```bash
 crontab -e
-# 15 4 * * * /opt/af3-cache/deploy/jetstream2/backup.sh >> /mnt/pgdata/backups/backup.log 2>&1
+# 15 4 * * * /opt/af3-cache/deploy/jetstream2/helpers/backup.sh >> /media/volume/application-backup/af3cache-daily/backup.log 2>&1
 ```
 
 - `restart: unless-stopped` + Docker enabled on boot ⇒ Postgres returns after

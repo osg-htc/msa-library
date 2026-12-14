@@ -72,6 +72,15 @@ echo "JOB  X-API-Key: $JOBKEY"
 echo "ADMIN X-API-Key: $ADMKEY"
 ```
 
+The api also needs the access policy file, or it refuses to start. The example
+ships with `enabled: false`, which is the key-only behaviour this runbook
+describes (`auth.md` covers the file and the CILogon token model that replaces
+the keys):
+
+```bash
+cp auth.yaml.example auth.yaml && chmod 600 auth.yaml
+```
+
 **Copy those two keys somewhere safe** — they're only in `.env.api` (mode 600,
 gitignored). The job key goes to OSPool submitters; the admin key stays with you.
 
@@ -186,7 +195,11 @@ curl -s -o /dev/null -w '%{http_code}\n' -X DELETE \
 ## 6. OSPool usage
 
 Jobs hit `https://<ip>.sslip.io/v1/query` and `/v1/uploads/*` with header
-`X-API-Key: <job key>`. The cert is normally trusted (Let's Encrypt) so no
+`X-API-Key: <job key>`. That is the pre-CILogon arrangement: it holds while
+`auth.yaml` has `enabled: false`, and afterwards for as long as the route
+tiers list `api_key`. The target is `Authorization: Bearer <CILogon token>`
+from `$_CONDOR_CREDS/<service>.use`; see `auth.md` for the credential types
+and the 401 / 403 / 429 / 503 contract a job client must follow. The cert is normally trusted (Let's Encrypt) so no
 `--insecure` / custom CA on execute nodes.
 
 Recommended job flow with in-flight claims (`/v1/in-flight/*`, same header):
@@ -345,6 +358,8 @@ curl -s https://<fqdn>/healthz           # NO -k needed anymore
   Dockerfile.
 - **Persistence**: all services `restart: unless-stopped` + Docker enabled on
   boot; LE certs persist in the `caddy_data` volume.
+- **Auth**: keys are one credential type under the access policy in
+  `auth.yaml`; which routes accept them, and CILogon tokens, is in `auth.md`.
 - **Rotate keys**: add a second value to `API_KEYS` (comma-separated),
   `up -d api`, hand out the new one, later drop the old.
 - **Logs**: `docker compose -f docker-compose.prod.yml -f docker-compose.api.yml

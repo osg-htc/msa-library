@@ -62,6 +62,7 @@ extend-immutable-calls = [
     "fastapi.Query",
     "fastapi.Path",
     "fastapi.Body",
+    "fastapi.Security",
 ]
 
 [tool.pytest.ini_options]

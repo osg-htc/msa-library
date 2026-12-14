@@ -161,6 +161,21 @@ grep -E '^(PUBLIC_HOST|API_KEYS|ADMIN_API_KEY|PGWEB_AUTH_PASS)=' .env.api
 `API_KEYS` is a comma-separated set, so rotation is: append the new key, restart
 `api`, hand it out, drop the old one later.
 
+The **access policy** is the third config file: who may call which route, with
+which credential, at what rate (CILogon identity, COmanage groups, API keys as
+a credential type). It is **mandatory** — the api refuses to start without a
+valid file, whatever mode it selects:
+
+```bash
+cp auth.yaml.example auth.yaml && chmod 600 auth.yaml
+```
+
+The example ships with `enabled: false`, which gives the key-only behaviour
+the rest of this runbook assumes (query routes public, `/v1/uploads/*` behind
+`API_KEYS`, `/v1/admin/*` behind `ADMIN_API_KEY`) and needs no CILogon client.
+Leave it that way until the instance is up; turning the policy on is Phase 11.
+Reference: `auth.md`.
+
 The **namespace registry** is the other config file: every OSDF namespace
 uploads may land in, with its token issuer, private-key path and capacity.
 `.env.api` points at it (`PELICAN_NAMESPACES_FILE=/etc/af3cache/namespaces.yaml`,
@@ -191,10 +206,10 @@ docker compose -f docker-compose.prod.yml -f docker-compose.api.yml logs api | g
 
 ## Phase 5 — Host assets the repo cannot carry
 
-`docker-compose.api.yml` bind-mounts seven host paths. **All must exist**, or
+`docker-compose.api.yml` bind-mounts eight host paths. **All must exist**, or
 Docker creates empty directories over them (which, for the two key files, then
-breaks ssh with "not a regular file", and for `namespaces.yaml` makes the api
-refuse to start with "is a directory").
+breaks ssh with "not a regular file", and for `namespaces.yaml` and
+`auth.yaml` makes the api refuse to start with "is a directory").
 
 ```bash
 sudo mkdir -p /opt/diamond          # required even for CLASSIFIER_IMPL=noop
@@ -202,8 +217,14 @@ sudo mkdir -p /mnt/pgdata/similarity && sudo chown "$USER" /mnt/pgdata/similarit
 ssh-keygen -t ed25519 -N "" -C "af3cache-api reclass $(hostname)" -f ~/.ssh/reclass_ed25519
 ssh-keyscan -t ed25519 149.165.171.231 > ~/.ssh/reclass_known_hosts
 ls -l ~/private-key.pem ~/.config/pelican ~/.ssh/reclass_ed25519 ~/.ssh/reclass_known_hosts \
-      /opt/af3-cache/deploy/jetstream2/namespaces.yaml
+      /opt/af3-cache/deploy/jetstream2/namespaces.yaml \
+      /opt/af3-cache/deploy/jetstream2/auth.yaml
 ```
+
+- **`auth.yaml`** (repo-relative, Phase 4) — mounted at
+  `/etc/af3cache/auth.yaml`, the default of `AUTH_CONFIG_FILE`. Mandatory in
+  every mode. Editing it later needs `up -d --no-build --force-recreate api`
+  (same inode caveat); check the file first, see Phase 11.
 
 - **`namespaces.yaml`** (repo-relative, Phase 4) — mounted at
   `/etc/af3cache/namespaces.yaml`. Every `private_key` it names must ALSO be
@@ -366,6 +387,17 @@ curl -sk https://$H/v2/query -H 'content-type: application/json' \
      -d '{"sequence":"MKTAYIAK","similarity_search":true}'               # 200; found:false or match_type:"similar"
 df -h /mnt/pgdata                                                        # still the volume
 ```
+
+These commands are written for `enabled: false` in `auth.yaml`, the state a
+new instance starts in, and they stay valid afterwards with two caveats. The
+`X-API-Key` calls work in every mode for as long as the route's tiers in
+`auth.yaml` list `api_key` / `admin_key` (the shipped example lists them; the
+key on `/v1/query` was never required and is harmless). The `/v2/query` call
+sends no credential: it answers 200 directly with `enabled: false` and in
+monitor mode, but under `enforcement: enforce` it starts a device login and
+holds the connection instead. There, send a token
+(`-H "Authorization: Bearer $TOKEN"`) or add `?auth=none` to get a plain 401.
+The per-mode checks are in Phase 11.
 
 `-k` is required while `CADDY_TLS=tls internal`. Swagger UI is at
 `https://$H/docs`; the pgweb console at `https://$H/webdbinterface` (browser
@@ -746,9 +778,23 @@ What it adds beyond the DB-shaped metrics from postgres-exporter:
 | `af3cache_similarity_stage_seconds{stage}` | where an ephemeral request spends its time (`dump`, `createdb`, `createindex`, `search`) — the number that decides `SIMILARITY_EPHEMERAL_INDEX` and the move to snapshot mode |
 | `af3cache_similarity_inflight` | pinned at `SIMILARITY_MAX_CONCURRENT` = a hung mmseqs (the queue timeout covers the wait, not the search) |
 | `af3cache_similarity_build_total{build_type,result}` | nightly/delta builds by outcome once snapshot mode is enabled |
+| `af3cache_auth_total{method,result}` | which credential types are still in use (`bearer`, `device`, `api_key`, `admin_key`, `none`) and how the checks end — the number that decides when a key type can be dropped from a tier. `would_reject` = monitor mode |
+| `af3cache_access_tier_total{route,tier}` | which tier of the route's `auth.yaml` entry admitted the request (`tier` is the zero-based index) — members vs anonymous on `/v1/query` |
+| `af3cache_rate_limit_total{route,tier,result}` | `allowed` / `limited`, and `would_limit` in monitor mode: what enforcing the configured limits would do to current traffic |
+| `af3cache_concurrency_reject_total{route,tier}` | requests refused by a concurrency cap (monitor mode: that would be) |
+| `af3cache_token_cache_total{result}` | inbound token cache: `hit` is the no-network path; `aud_mismatch` = `accepted_audiences` is missing the client ID job tokens carry; `unavailable` / `stale_served` = CILogon unreachable |
+| `af3cache_token_cache_entries` | cache size vs `token_cache.max_entries` |
+| `af3cache_idp_requests_total{endpoint,result}` | outbound calls to CILogon. `userinfo` should run at about one per live token per minute; nothing caps it, so a flood of unknown tokens shows up here and nowhere else |
+| `af3cache_device_flow_total{result}`, `af3cache_device_flow_pending` | server-run device logins by outcome, and how many connections are currently held waiting for a human |
 | `af3cache_in_flight_claims_total{event}` | in-flight claim traffic: `created` / `heartbeat` / `released` / `closed` / `pruned` — is the job client using claims, and do they end at an upload (`closed`) or by expiry (`pruned`) |
 | `af3cache_in_flight_errors_total{op}` | in-flight failures that were swallowed so the query / upload could proceed — the ONLY place they show, by design |
 | `af3cache_in_flight_claim_age_at_close_seconds` | histogram: how long a claim was open when its upload request closed it, i.e. real compute time per MSA |
+
+The auth series only move once `auth.yaml` has `enabled: true`; label values
+and the queries to watch during monitor mode are in `auth.md`, "Metrics".
+Device-login responses are counted as requests but excluded from
+`af3cache_http_request_duration_seconds`, so the human wait does not distort
+the p95 panels.
 
 > **Label cardinality is load-bearing.** Requests are labelled by route TEMPLATE
 > (`/v1/uploads/{ingestion_id}/complete`), never the raw path — there are 423k+
@@ -793,18 +839,417 @@ throwaway, so production is unreachable by construction. Afterwards remove the
 root-owned `__pycache__` the container leaves behind:
 `sudo find /opt/af3-cache -name __pycache__ -type d -exec rm -rf {} +`
 
-> **Known failures (pre-existing, 3 of 168):** `test_no_credential_rejected`,
-> `test_complete_requires_api_key`, `test_request_requires_api_key` all fail with
-> `TypeError: not all arguments converted during string formatting`.
-> `RedactSecretsFilter._KV_RE` in `app/core/logging.py` matches the format string's
-> OWN placeholder in `app/core/security.py` (`x-api-key=%s` becomes
-> `x-api-key=<redacted>`), leaving zero placeholders with two args. In production
-> this silently kills that auth-rejection log line. Scheduled for the phase 4
-> logging rework.
+> The three long-standing "no credential" failures (a log format string that
+> the redaction filter mangled in `app/core/security.py`) are gone: that module
+> was replaced by `app/auth/access.py`. The suite is expected to pass in full.
 
 The `af3cache_reap_exposure` metric is **read-only**. It counts what the
 maintenance/reap job *would* delete. That job is deliberately not scheduled — see
 the Phase 9 warning.
+
+---
+
+## Phase 11 — Inbound auth (CILogon / `auth.yaml`)
+
+Gates the API on CILogon identity and COmanage group membership, with every
+route's policy in `deploy/jetstream2/auth.yaml`. What the file can express,
+the client-facing responses and the token cache rules are in `auth.md`; this
+phase is the procedure: bring an instance onto the feature, turn it on in
+stages, verify, roll back.
+
+A **new** instance already has `auth.yaml` (Phase 4) and migration 0018
+(Phase 6) and starts at "Staged rollout" below. An **existing** instance that
+predates the feature starts at the top.
+
+### Prerequisites
+
+Needed before stage 2 (not for the first deploy, which runs with
+`enabled: false`):
+
+- The COmanage-registered **CILogon client**: device grant enabled, scopes
+  `openid profile email org.cilogon.userinfo`, `isMemberOf` released. Its
+  client ID and client secret go into `auth.yaml` (`issuers.cilogon.client_id`
+  / `client_secret`).
+- The **client ID that credmon's job tokens carry in `aud`**, if credmon uses
+  a different CILogon client than the one above. It goes into
+  `accepted_audiences`. Without it every job token is rejected with 401; in
+  monitor mode this shows as `af3cache_token_cache_total{result="aud_mismatch"}`.
+- The exact COmanage group strings for members and admins, as they appear in
+  `isMemberOf` (`groups:` in `auth.yaml`).
+- The job wrapper sends `Authorization: Bearer` from
+  `$_CONDOR_CREDS/<service>.use` and follows the response contract in
+  `auth.md`. Needed before stage 4, not before stage 2: keys keep working
+  until then.
+
+To see what CILogon actually returns for this client before enabling the
+policy, run one device login with the probe. It prints the login link, then
+the claim names, the values the policy uses (`iss`, `aud`, `nbf`, `sub`, the
+requester claims, `isMemberOf`), which configured groups match and whether
+the audience would be accepted. It never prints the token.
+
+```bash
+cd /opt/af3-cache && uv run python scripts/auth_probe.py deploy/jetstream2/auth.yaml
+```
+
+### Before deploying: take the rollback points
+
+Do this **before** `git pull`, while the tree and the image are still the old
+ones. The full rollback below depends on all four.
+
+```bash
+cd /opt/af3-cache/deploy/jetstream2
+docker tag af3cache-api:latest af3cache-api:pre-oidc
+cp -p docker-compose.api.yml docker-compose.api.yml.pre-oidc
+cp -p Caddyfile              Caddyfile.pre-oidc
+cp -p .env.api               .env.api.pre-oidc
+docker image ls af3cache-api                        # both tags, same IMAGE ID
+```
+
+If the tree already carries the change (it was pulled, or edited in place),
+the two tracked files can still be recovered from the last commit before it:
+
+```bash
+git -C /opt/af3-cache show <commit-before>:deploy/jetstream2/docker-compose.api.yml > docker-compose.api.yml.pre-oidc
+git -C /opt/af3-cache show <commit-before>:deploy/jetstream2/Caddyfile              > Caddyfile.pre-oidc
+```
+
+The image tag cannot be recovered that way: once the new image is built,
+`latest` is the new code. Tag first.
+
+### Create `auth.yaml`
+
+```bash
+cd /opt/af3-cache && git pull
+cd /opt/af3-cache/deploy/jetstream2
+cp auth.yaml.example auth.yaml && chmod 600 auth.yaml
+grep -n '^enabled:' auth.yaml                       # enabled: false
+$EDITOR auth.yaml     # client_id, client_secret, accepted_audiences, group strings
+```
+
+Keep `enabled: false` for the first deploy. The client ID and secret can stay
+at `CHANGE-ME` until stage 2 (they must be non-empty, nothing more, while the
+policy is disabled).
+
+Build the new image without starting it, then check the file with it:
+
+```bash
+docker compose -f docker-compose.prod.yml -f docker-compose.api.yml build api
+docker compose -f docker-compose.prod.yml -f docker-compose.api.yml run --rm --no-deps \
+  --entrypoint 'python -m app.core.auth_config /etc/af3cache/auth.yaml' api
+```
+
+`OK: /etc/af3cache/auth.yaml` followed by one line per route entry means the
+file is valid; `INVALID: ...` names the problem and exits 1. The check uses
+the compose mount, so it also proves the mount is in place. Run the same
+command before **every** later recreate of `api` that follows an `auth.yaml`
+edit. It does not check that every route of the app is covered — only startup
+does — so also read the api log after each recreate.
+
+From the moment `build api` finishes, `af3cache-api:latest` is the new code
+while the old container keeps running. Do not leave the instance in this
+state: anything that recreates `api` now would start the new image against
+the old schema. Go straight on.
+
+### First deploy (migration 0018)
+
+> **`auth.yaml` and the compose mount must both be in place before the new
+> image starts.** The file is mandatory in every mode. Without it the api
+> exits at startup (`auth config '/etc/af3cache/auth.yaml' not found`, or
+> `is a directory` when the host file was missing and Docker created a
+> directory for the mount) and the healthcheck never passes.
+
+> **From migration 0018 on, API-key uploads stop publishing as
+> OSG-Generated — at once, and regardless of `enabled`.** 0018 replaces the
+> requester-name patterns of 0017 (`msa_sources.authorized_requesters`) with
+> a `publish_source` the api sets from the caller's *verified* identity.
+> Uploads that today match a name pattern under the shared API key publish as
+> community-contributed from this step until those jobs send a CILogon token
+> whose holder is in the admins group **and** the policy is enabled. Uploads
+> still in flight when the migration runs publish as community-contributed
+> too. Rows already published are not touched. If that gap is not acceptable
+> yet, do not deploy.
+
+The migration adds a nullable column, replaces one function and updates one
+row. Run it with the api stopped, as for 0017:
+
+```bash
+cd /opt/af3-cache/deploy/jetstream2
+docker compose -f docker-compose.prod.yml -f docker-compose.api.yml stop api
+docker compose -f docker-compose.prod.yml --profile tools run --rm --build migrate
+docker compose -f docker-compose.prod.yml --profile tools run --rm \
+  --entrypoint 'alembic current' migrate            # -> 0018 (head)
+docker compose -f docker-compose.prod.yml -f docker-compose.api.yml -f docker-compose.monitoring.yml \
+               up -d --no-build --force-recreate api
+docker compose -f docker-compose.prod.yml -f docker-compose.api.yml ps      # api healthy
+docker compose -f docker-compose.prod.yml -f docker-compose.api.yml logs --tail=100 api | grep 'auth: loaded'
+# auth: loaded /etc/af3cache/auth.yaml: enabled=False enforcement=monitor issuer=https://cilogon.org groups=... routes=8
+```
+
+`caddy` is not recreated: the Caddyfile changed only in a comment. The device
+login stream needs no proxy setting (Caddy flushes a response of unknown
+length immediately), and `flush_interval -1` must not be added, because it
+stops Caddy cancelling the upstream request when a client disconnects. The outage is the window
+between `stop api` and the api turning healthy.
+
+If the api does not become healthy, read `logs --tail=50 api`: an `auth.yaml`
+problem is reported in one line that names it, including
+`route(s) not covered by any routes: entry` when the app mounts a route the
+file has no entry for.
+
+### Staged rollout
+
+Each stage is an `auth.yaml` edit, a check, and a recreate of `api` only. Each
+is reversed by undoing the edit and recreating again.
+
+```bash
+cd /opt/af3-cache/deploy/jetstream2
+$EDITOR auth.yaml
+docker compose -f docker-compose.prod.yml -f docker-compose.api.yml run --rm --no-deps \
+  --entrypoint 'python -m app.core.auth_config /etc/af3cache/auth.yaml' api
+docker compose -f docker-compose.prod.yml -f docker-compose.api.yml -f docker-compose.monitoring.yml \
+               up -d --no-build --force-recreate api
+docker compose -f docker-compose.prod.yml -f docker-compose.api.yml logs --tail=100 api | grep 'auth: loaded'
+```
+
+Recreating `api` empties the inbound token cache and resets rate-limit
+counters and pending device logins; with the policy on, expect one CILogon
+userinfo call per live token right after each recreate.
+
+| Stage | `auth.yaml` | Behaviour | Watch before moving on |
+|---|---|---|---|
+| 1. Disabled | `enabled: false` | As before the feature: query public and unlimited, uploads behind `API_KEYS`, admin behind `ADMIN_API_KEY`. Proves the build, the mount and the config load. The only change is the OSG-Generated note above. | api healthy; `auth: loaded` in the log; the Phase 8 curls; cron helpers (`sweep_ingestions.log`) still succeeding; 5xx alert quiet |
+| 2. Monitor | `enabled: true`, `enforcement: monitor`, real client ID / secret, `api_key` / `admin_key` listed on every gated tier | Uploads and admin need a valid credential: the key, or a token that satisfies the tier. Query stays open and unlimited. Group failures on query routes, limits, concurrency caps and device-flow requirements are counted and logged only. | see below |
+| 3. Enforce | `enforcement: enforce` — on the dev instance first, then production | Everything in the file applies: anonymous `/v1/query` is rate-limited per IP, token-less `/v2/query`, uploads and admin calls get a device login instead of an answer. | `af3cache_rate_limit_total{result="limited"}`, `af3cache_app_errors_total{code=~"unauthenticated\|forbidden\|rate_limited\|idp_unavailable"}`, `af3cache_device_flow_pending`, cron logs |
+| 4. Remove keys, per tier | drop `api_key` from the uploads tier (and the `/v1/query` member tier); later `admin_key` from the admin tier | That route accepts tokens and device logins only. | `af3cache_auth_total{method="api_key"}` flat at zero **before** the edit |
+
+What to watch in stage 2, which should run long enough to cover a normal
+week of job traffic:
+
+- **Job tokens are accepted.** `af3cache_auth_total{method="bearer",result="ok"}`
+  rises once the wrapper sends tokens;
+  `af3cache_token_cache_total{result="aud_mismatch"}` stays at zero (if not,
+  add credmon's client ID to `accepted_audiences`).
+- **What enforcing would do to anonymous `/v1/query`.**
+  `af3cache_rate_limit_total{route="/v1/query",result="would_limit"}`. OSPool
+  jobs behind one NAT address share a bucket; find the heavy addresses in the
+  Caddy access log (`auth.md`, "Metrics") and size the anonymous limit, or get
+  those jobs onto tokens, before stage 3.
+- **Who would be refused.** `af3cache_auth_total{result="would_reject"}`.
+- **Load on CILogon.** `af3cache_idp_requests_total{endpoint="userinfo"}` at
+  about one call per live token per minute, `result="unavailable"` near zero.
+- **Token-less `/v2/query` callers.** Scripts that call `/v2/query` without a
+  credential keep working in monitor mode and break at stage 3 (they get a
+  held stream instead of JSON). Give them a token or `?auth=none` first.
+
+In monitor mode a key is accepted on uploads and admin only while the tier
+lists its type, so do not remove `api_key` / `admin_key` from a gated tier
+before stage 3. A request with no credential to those routes still gets the
+old immediate 401 (`{"detail": ...}`), not a device prompt.
+
+Stage 4 has one hard dependency: `admin_key` can be removed only once cron,
+the maintenance helpers and the NR-BLAST box (which posts results with the
+admin key) have a non-interactive token credential. How they get one is not
+decided (`auth.md`, "Open items"); until then `admin_key` stays on the admin
+tier.
+
+### Verification
+
+Run through the public hostname (through Caddy), not against `api:8000`: the
+streaming and the aborted-connection behaviour depend on the edge.
+
+```bash
+cd /opt/af3-cache/deploy/jetstream2
+H=$(grep '^PUBLIC_HOST='   .env.api | cut -d= -f2)
+JOB=$(grep '^API_KEYS='    .env.api | cut -d= -f2)
+ADM=$(grep '^ADMIN_API_KEY=' .env.api | cut -d= -f2)
+TOKEN=...       # CILogon access token of an account in the users group, e.g. the
+                # content of $_CONDOR_CREDS/<service>.use from a running job
+ADMTOKEN=...    # same, for an account in the admins group
+Q='{"sequence":"MKTAYIAK"}'
+metric() { docker exec af3cache-api-1 python -c \
+  "import urllib.request;print(urllib.request.urlopen('http://localhost:8000/metrics').read().decode())" \
+  | grep "^$1"; }
+```
+
+**Public routes** (every mode):
+
+```bash
+curl -sk https://$H/healthz                                              # {"status":"ok"}
+curl -sk -o /dev/null -w '%{http_code}\n' https://$H/v1/stats            # 200
+curl -sk -o /dev/null -w '%{http_code}\n' https://$H/metrics             # 404 (blocked at the edge)
+```
+
+**`/v1/query`** (anonymous tier, hint, limit; enforce):
+
+```bash
+# anonymous: 200, hint headers, "notice" in the body
+curl -sk -D - https://$H/v1/query -H 'content-type: application/json' -d "$Q" \
+  | grep -i -E '^HTTP|x-access-hint|x-ratelimit-remaining|notice'
+# loop past the anonymous limit: 200s, then 429 with Retry-After
+for i in $(seq 1 120); do curl -sk -o /dev/null -w '%{http_code}\n' https://$H/v1/query \
+  -H 'content-type: application/json' -d "$Q"; done | sort | uniq -c
+curl -sk -D - -o /dev/null https://$H/v1/query -H 'content-type: application/json' -d "$Q" \
+  | grep -i -E '^HTTP|retry-after'
+# same loop with a member token: all 200, no hint
+for i in $(seq 1 120); do curl -sk -o /dev/null -w '%{http_code}\n' https://$H/v1/query \
+  -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' -d "$Q"; done | sort | uniq -c
+```
+
+**`/v2/query`** (token, bad token, device login; enforce):
+
+```bash
+curl -sk https://$H/v2/query -H "Authorization: Bearer $TOKEN" \
+     -H 'content-type: application/json' -d "$Q"                         # plain JSON, 200
+curl -sk -o /dev/null -w '%{http_code}\n' https://$H/v2/query -H 'Authorization: Bearer not-a-token' \
+     -H 'content-type: application/json' -d "$Q"                         # 401
+curl -sk -o /dev/null -w '%{http_code}\n' "https://$H/v2/query?auth=none" \
+     -H 'content-type: application/json' -d "$Q"                         # 401, no stream
+# no credential: prints https://cilogon.org/device/?user_code=..., waits; approve it
+# in a browser -> "Authenticated." and the JSON result as the last line
+curl -Nk -X POST https://$H/v2/query -H 'content-type: application/json' -d "$Q"; echo "curl exit=$?"
+# same, as JSON events
+curl -Nk -X POST https://$H/v2/query -H 'Accept: application/x-ndjson' \
+     -H 'content-type: application/json' -d "$Q"
+```
+
+Repeat the token-less call three more times: approve with an account outside
+the group (last line is the 403 body with the enrollment URL and message),
+deny it at CILogon, and let it time out (set `device_flow.max_wait_seconds`
+low on the dev instance). In all three the last line is the error body and
+`curl exit=` is non-zero (18, or 92 over HTTP/2) although the HTTP status was
+200. No token text may appear in the output or in `docker logs af3cache-api-1`.
+
+**Uploads** (requester from the token, publish source; monitor or enforce):
+
+```bash
+SHA=$(printf x | sha256sum | cut -d' ' -f1)
+# token caller with a spoofed body requester
+curl -sk https://$H/v1/uploads/request -H "Authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' \
+  -d "{\"sequence\":\"MKTAYIAKQRW\",\"db_version\":\"auth-test\",\"declared_size_bytes\":321,\
+\"declared_sha256\":\"$SHA\",\"requester\":\"someone-else\"}"
+# key caller: still accepted while the uploads tier lists api_key
+curl -sk https://$H/v1/uploads/request -H "X-API-Key: $JOB" \
+  -H 'content-type: application/json' \
+  -d "{\"sequence\":\"MKTAYIAKQRY\",\"db_version\":\"auth-test\",\"declared_size_bytes\":321,\
+\"declared_sha256\":\"$SHA\",\"requester\":\"someone-else\"}"
+# repeat the first call with $ADMTOKEN and a third sequence, then:
+docker compose -f docker-compose.prod.yml exec -T db psql -U af3 -d af3cache -c "
+select created_at, requester, publish_source, status from msa_ingestions
+where db_version = 'auth-test' order by created_at;"
+```
+
+Expected: the token rows carry the token's identity (`eppn`, else `email`,
+else `sub`) in `requester`, not `someone-else`; the key row carries
+`someone-else`; `publish_source` is `OSG-Generated` only on the `$ADMTOKEN`
+row and NULL on the others. To confirm the publish itself, upload and complete
+one object as an admins-group member (the entry is published as
+`OSG-Generated`) and one as a users-only member or with the API key
+(community-contributed). The test rows above are never completed and are
+expired by the sweeper after 24 h.
+
+**Admin** (tier, enrollment pointer, keys, cron):
+
+```bash
+curl -sk https://$H/v1/admin/config -H "X-API-Key: $ADM"                  # 200 while admin_key is listed
+curl -sk https://$H/v1/admin/config -H "Authorization: Bearer $ADMTOKEN"  # 200
+curl -sk https://$H/v1/admin/config -H "Authorization: Bearer $TOKEN"     # 403, enrollment url + message
+curl -sk https://$H/v1/admin/auth/cache -H "X-API-Key: $ADM"              # cache counts, no tokens or claims
+helpers/sweep_ingestions.sh && tail -2 /mnt/pgdata/backups/sweep_ingestions.log
+```
+
+**Token cache** (one upstream call per token per window):
+
+```bash
+metric af3cache_idp_requests_total | grep userinfo
+# 50 parallel requests with one token the cache has not seen (a freshly issued
+# one, or flush first: curl -sk -X POST https://$H/v1/admin/auth/cache/flush -H "X-API-Key: $ADM")
+seq 1 50 | xargs -P 50 -I{} curl -sk -o /dev/null https://$H/v1/query \
+  -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' -d "$Q"
+metric af3cache_idp_requests_total | grep userinfo      # result="ok" rose by exactly 1
+# again within 60 s: no rise
+```
+
+**CILogon outage** (dev instance only): point `issuers.cilogon.issuer` at a
+dead host, or block egress to cilogon.org briefly, with a token already in the
+cache. The cached token still uploads, `/v1/admin/config` with a token
+answers 503 `idp_unavailable`, `/v1/query` with an unseen token answers
+through the anonymous tier, and the admin key still works.
+
+**Config is live** — edit a tier's `per_minute`, check, recreate `api`, and
+confirm with the loop above that the new limit applies.
+
+**Prometheus / Grafana** — the auth, tier, limit and device-flow counters
+move; the 5xx alert stays quiet (401, 403 and 429 are not 5xx; a burst of 503
+`idp_unavailable` during a CILogon outage is).
+
+### Rollback
+
+Three levels. Use the lowest one that fixes the problem.
+
+**1. Fast: switch the policy off.** Behaviour returns to public query routes
+and API keys. No rebuild, no schema change; the token cache and limits simply
+stop being consulted.
+
+```bash
+cd /opt/af3-cache/deploy/jetstream2
+sed -i 's/^enabled:.*/enabled: false/' auth.yaml && grep -n '^enabled:' auth.yaml
+docker compose -f docker-compose.prod.yml -f docker-compose.api.yml -f docker-compose.monitoring.yml \
+               up -d --no-build --force-recreate api
+```
+
+Going back one stage instead (enforce to monitor) is the same command with
+`s/^enforcement:.*/enforcement: monitor/`. Neither brings back the
+OSG-Generated flip for API-key uploads; that is level 3.
+
+**2. Full: previous image and config.** Needs the rollback points taken before
+deploying.
+
+```bash
+cd /opt/af3-cache/deploy/jetstream2
+cp -p docker-compose.api.yml.pre-oidc docker-compose.api.yml
+cp -p Caddyfile.pre-oidc              Caddyfile
+cp -p .env.api.pre-oidc               .env.api
+docker tag af3cache-api:pre-oidc af3cache-api:latest
+docker compose -f docker-compose.prod.yml -f docker-compose.api.yml -f docker-compose.monitoring.yml \
+               up -d --no-build --force-recreate api caddy
+docker compose -f docker-compose.prod.yml -f docker-compose.api.yml ps
+```
+
+`--no-build` is what makes this a rollback: the source tree still holds the
+new code, so any `up --build` / `build api` from it would put the new image
+back under `latest`. Check out the previous commit before the next rebuild.
+The previous image runs unchanged against the 0018 schema (it ignores the new
+column), so no downgrade is needed for it to work. `auth.yaml` can stay where
+it is; nothing mounts it any more.
+
+**3. Optional: migration downgrade.** Only needed to bring the requester-name
+pattern flip back (API-key uploads matching `authorized_requesters` publish as
+OSG-Generated again). The downgrade restores the 0017 function and the two
+seeded patterns. Run it with the api stopped and **only together with level
+2**: the new image must never run against the 0017 schema.
+
+```bash
+cd /opt/af3-cache/deploy/jetstream2
+docker compose -f docker-compose.prod.yml -f docker-compose.api.yml stop api
+docker compose -f docker-compose.prod.yml --profile tools run --rm \
+  --entrypoint 'alembic downgrade 0017' migrate
+docker compose -f docker-compose.prod.yml --profile tools run --rm \
+  --entrypoint 'alembic current' migrate            # -> 0017
+# then level 2 (restore files, retag, up -d --no-build --force-recreate api caddy)
+```
+
+No `--build` here either: the downgrade needs the `migrate` image built
+during the deploy, which contains migration 0018. Run it before checking out
+older source. Requester values written while the policy was enabled stay as
+written.
+
+---
+
+## Migration 0019 (entry visibility and ownership)
+
+Deploy and rollback steps, and what changes for hand-written SQL, are in
+[private-entries.md](private-entries.md#deploying-migration-0019).
 
 ---
 
@@ -817,8 +1262,11 @@ docker compose -f deploy/jetstream2/docker-compose.prod.yml \
                -f deploy/jetstream2/docker-compose.api.yml up -d --build api
 ```
 
-`.env.api` / `.env.prod` / `namespaces.yaml` sit inside the tree but are
-gitignored, so a pull never touches them. Do not rsync over a git working tree.
+`.env.api` / `.env.prod` / `namespaces.yaml` / `auth.yaml` sit inside the tree
+but are gitignored, so a pull never touches them. A pull can add a route that
+`auth.yaml` has no entry for; the new image then refuses to start until the
+file covers it (Phase 11, `auth.md` "Startup validation"), so read the api log
+after every update. Do not rsync over a git working tree.
 
 If the update carries a migration (a new file under `migrations/versions/`),
 run it BEFORE starting the new image — new code may insert into columns the
@@ -872,6 +1320,7 @@ Each of these was hit for real while building `af3-dev`.
 | Restore prints dozens of `already exists` errors, then FK violations on `msa_cache_entries` / `msa_ingestions` | `migrate` ran before the restore, so the FKs were enforced *during* `COPY` instead of being added after it; the affected tables end up **empty** | Phase 6 B — `DROP DATABASE ... WITH (FORCE)`, recreate, restore with `ON_ERROR_STOP=1 --single-transaction` |
 | Restore appears to work but the API returns `found:false` for everything | `msa_sequences` loaded, `msa_cache_entries` did not | Same as above; verify with the row-count query |
 | `api` container starts but classification/token issuance misbehaves | a bind-mounted host path did not exist, so Docker created an empty directory over it | Phase 5 |
+| `api` restarts in a loop, log says `auth config ... not found` / `is a directory` / `invalid:` / `route(s) not covered` | `auth.yaml` is missing, was missing when the container was created (Docker made a directory for the mount), fails validation, or lacks an entry for a route the app mounts | Phase 4 / Phase 11 — create or fix the file, check it, `up -d --no-build --force-recreate api` |
 | Cron backup silently stops producing dumps | helper scripts resolve `./.env.prod` and the compose file relative to `helpers/` | Phase 9 |
 
 ## Corrections to the phase-1/2 runbooks
@@ -990,7 +1439,8 @@ Remote contract: `reclass-submit inbox/<file>` prints a job id
 box's `reclass.sh` needs OUR admin key to post results: it reads
 `~/reclass/.api_key` (mode 600) there.
 
-Endpoints (admin key):
+Endpoints (admin tier of `auth.yaml`: the admin key while the tier lists
+`admin_key`, or a token of an admins-group member):
 
 | route | does |
 |---|---|

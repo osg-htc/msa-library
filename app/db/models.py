@@ -82,6 +82,19 @@ class MsaCacheEntry(Base):
     query_name: Mapped[str] = mapped_column(
         Text, nullable=False, default="Unclassified", server_default="Unclassified"
     )
+    # 0019: 'public' (everyone) or 'private' (owner only). Who may read an
+    # entry is decided in app/services/entry_access.py, nowhere else.
+    visibility: Mapped[str] = mapped_column(
+        Text, nullable=False, default="public", server_default="public"
+    )
+    # CILogon (issuer, sub) of the uploader; NULL for key/admin/bulk ingests.
+    owner_issuer: Mapped[str | None] = mapped_column(Text)
+    owner_sub: Mapped[str | None] = mapped_column(Text)
+    # Opaque id exposed by the API; the bigserial `id` never is.
+    entry_id: Mapped[str] = mapped_column(
+        UUID(as_uuid=False), nullable=False, unique=True,
+        server_default=func.gen_random_uuid(),
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
@@ -103,9 +116,9 @@ class MsaSource(Base):
     # NULL => never cull. Else a cache entry from this source goes stale after
     # N days WITHOUT a query hit (popularity-based, not time-since-upload).
     idle_ttl_days: Mapped[int | None] = mapped_column(Integer)
-    # SQL LIKE patterns. A community upload whose msa_ingestions.requester
-    # matches any element is published under THIS source instead (DB trigger,
-    # migration 0017). Nothing in the app reads it; documented here only.
+    # RETIRED (migration 0018): always empty, read by nothing. Was 0017's SQL
+    # LIKE patterns on msa_ingestions.requester; the publish-time source flip
+    # is now driven by msa_ingestions.publish_source. Column kept for now.
     authorized_requesters: Mapped[list[str]] = mapped_column(
         ARRAY(Text), nullable=False, default=list, server_default="{}"
     )
@@ -160,6 +173,18 @@ class MsaIngestion(Base):
         DateTime(timezone=True), nullable=False
     )
     requester: Mapped[str | None] = mapped_column(Text)
+    # Set by the API from the caller's VERIFIED identity at upload-request
+    # time (0018): the msa_sources row the entry should publish under. The DB
+    # trigger applies it only if that source exists and is enabled. NULL =
+    # publish under the requested (community) source. No FK on purpose.
+    publish_source: Mapped[str | None] = mapped_column(Text)
+    # 0019: requested visibility, and the uploader's verified CILogon
+    # (issuer, sub). Owner is NULL for key callers and admin ingests.
+    visibility: Mapped[str] = mapped_column(
+        Text, nullable=False, default="public", server_default="public"
+    )
+    owner_issuer: Mapped[str | None] = mapped_column(Text)
+    owner_sub: Mapped[str | None] = mapped_column(Text)
     # The msa_in_flight_claims.id this upload request closed (0018). No FK:
     # the claim row is deleted at close-out.
     in_flight_claim_id: Mapped[str | None] = mapped_column(UUID(as_uuid=False))

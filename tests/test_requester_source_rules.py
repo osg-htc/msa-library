@@ -1,13 +1,22 @@
-"""msa_sources.authorized_requesters (migration 0017): a community upload from
-an authorized requester is published as the claiming source (OSG-Generated)
-from the moment the cache entry exists — no nightly re-sourcing, so
-GET /v1/stats never counts it as community.
+"""Publish-time source flip (migration 0017, re-keyed by 0018): a community
+upload whose ingestion carries `publish_source` is published as that source
+(OSG-Generated) from the moment the cache entry exists — no nightly
+re-sourcing, so GET /v1/stats never counts it as community.
+
+0017 decided the flip from LIKE patterns on the self-declared
+msa_ingestions.requester (`msa_sources.authorized_requesters`). 0018 retired
+that: the API sets msa_ingestions.publish_source from the caller's verified
+identity and the trigger only honours that column. These tests keep 0017's
+publish-mechanics coverage under the new key; the API layer does not pass
+publish_source yet from an X-API-Key request, so the tests stamp it on the
+in-flight row directly (what request_upload(publish_source=...) writes; see
+tests/test_publish_source.py for the service path).
 
 Mechanics under test: BEFORE INSERT trigger on msa_cache_entries rewrites
-source for the in-flight ingestion's requester; BEFORE UPDATE OF
+source from the in-flight ingestion's publish_source; BEFORE UPDATE OF
 cache_entry_id trigger on msa_ingestions copies the entry's source back onto
-the audit row; both inside the publish transaction. The API is untouched —
-jobs still request 'Community Contributed - Cached'.
+the audit row; both inside the publish transaction. Jobs still request
+'Community Contributed - Cached'.
 """
 
 from __future__ import annotations
@@ -70,10 +79,22 @@ async def _request(client, *, sequence, requester):
     return r.json(), a3m
 
 
-async def _upload(client, osdf_stub, *, requester, sequence=None):
-    """request -> inject bytes -> complete (inline verify). Returns the request."""
+async def _set_publish_source(db_session, iid, publish_source):
+    await db_session.execute(
+        text("update public.msa_ingestions set publish_source = :p where id = :id"),
+        {"p": publish_source, "id": iid},
+    )
+
+
+async def _upload(
+    client, osdf_stub, *, requester, sequence=None, db_session=None, publish_source=None
+):
+    """request -> (stamp publish_source) -> inject bytes -> complete (inline
+    verify). Returns the request."""
     sequence = sequence or next(_SEQS)
     req, a3m = await _request(client, sequence=sequence, requester=requester)
+    if publish_source is not None:
+        await _set_publish_source(db_session, req["ingestion_id"], publish_source)
     osdf_stub.objects[req["osdf_uri"]] = a3m
     r = await _complete(client, req["ingestion_id"])
     assert r.status_code == 200, r.text
@@ -115,32 +136,26 @@ async def _entries_for(db_session, sequence):
     ).all()
 
 
-async def test_seed_lists_daniels_identities(db_session):
-    pats = (
-        await db_session.execute(
-            text("select authorized_requesters from public.msa_sources where name = :n"),
-            {"n": OSG},
-        )
-    ).scalar_one()
-    assert "damorales4%" in pats and OSPOOL in pats
-    # nobody else claims requesters
-    others = (
+async def test_patterns_are_retired(db_session):
+    """0018 emptied every source's authorized_requesters (0017 had seeded
+    Daniel's two identities on OSG-Generated)."""
+    claimed = (
         await db_session.execute(
             text(
                 "select name from public.msa_sources "
-                "where cardinality(authorized_requesters) > 0 and name <> :n"
-            ),
-            {"n": OSG},
+                "where cardinality(authorized_requesters) > 0"
+            )
         )
     ).all()
-    assert others == []
+    assert claimed == []
 
 
-@pytest.mark.parametrize("requester", [CHTC, "damorales4@wisc.edu", OSPOOL])
-async def test_authorized_requester_publishes_as_osg(
-    client, db_session, osdf_stub, requester
-):
-    req = await _upload(client, osdf_stub, requester=requester)
+@pytest.mark.parametrize("requester", [CHTC, "damorales4@wisc.edu", OSPOOL, OTHER, None])
+async def test_publish_source_publishes_as_osg(client, db_session, osdf_stub, requester):
+    """Whatever the (self-declared) requester says, publish_source decides."""
+    req = await _upload(
+        client, osdf_stub, requester=requester, db_session=db_session, publish_source=OSG
+    )
     row = await _rows(db_session, req["ingestion_id"])
     assert row.status == "available" and row.cache_entry_id is not None
     assert row.entry_source == OSG
@@ -153,8 +168,10 @@ async def test_authorized_requester_publishes_as_osg(
     assert [h["source"] for h in hits] == [OSG]
 
 
-@pytest.mark.parametrize("requester", [OTHER, None])
-async def test_other_requesters_stay_community(client, db_session, osdf_stub, requester):
+@pytest.mark.parametrize("requester", [CHTC, "damorales4@wisc.edu", OSPOOL, OTHER, None])
+async def test_no_publish_source_stays_community(client, db_session, osdf_stub, requester):
+    """Includes the requesters 0017's patterns used to match: names alone no
+    longer flip anything."""
     req = await _upload(client, osdf_stub, requester=requester)
     row = await _rows(db_session, req["ingestion_id"])
     assert row.status == "available"
@@ -167,14 +184,19 @@ async def test_reupload_of_promoted_sequence_upserts_osg_row(
     """The BEFORE INSERT flip happens before ON CONFLICT arbitration, so a
     re-upload lands on the existing OSG-Generated row instead of creating the
     colliding community duplicate the old nightly job had to skip."""
-    first = await _upload(client, osdf_stub, requester=CHTC)
+    first = await _upload(
+        client, osdf_stub, requester=CHTC, db_session=db_session, publish_source=OSG
+    )
     seq = first["sequence"]
     before = await _entries_for(db_session, seq)
     assert [e.source for e in before] == [OSG]
 
     # request_upload's AlreadyCached check looks for a live COMMUNITY entry
     # (API unchanged), so the re-upload goes through and must upsert the OSG row
-    second = await _upload(client, osdf_stub, requester=CHTC, sequence=seq)
+    second = await _upload(
+        client, osdf_stub, requester=CHTC, sequence=seq,
+        db_session=db_session, publish_source=OSG,
+    )
     after = await _entries_for(db_session, seq)
     assert [e.source for e in after] == [OSG]
     assert after[0].id == before[0].id  # same row, refreshed
@@ -183,23 +205,15 @@ async def test_reupload_of_promoted_sequence_upserts_osg_row(
     assert row.cache_entry_id == before[0].id and row.ingestion_source == OSG
 
 
-async def test_empty_list_disables_the_flip(client, db_session, osdf_stub):
-    await db_session.execute(
-        text("update public.msa_sources set authorized_requesters = '{}' where name = :n"),
-        {"n": OSG},
-    )
-    req = await _upload(client, osdf_stub, requester=CHTC)
-    row = await _rows(db_session, req["ingestion_id"])
-    assert row.entry_source == COMMUNITY and row.ingestion_source == COMMUNITY
-
-
 async def test_disabled_target_source_does_not_claim(client, db_session, osdf_stub):
     await db_session.execute(
         text("update public.msa_sources set enabled = false where name = :n"), {"n": OSG}
     )
-    req = await _upload(client, osdf_stub, requester=CHTC)
+    req = await _upload(
+        client, osdf_stub, requester=CHTC, db_session=db_session, publish_source=OSG
+    )
     row = await _rows(db_session, req["ingestion_id"])
-    assert row.entry_source == COMMUNITY
+    assert row.entry_source == COMMUNITY and row.ingestion_source == COMMUNITY
 
 
 async def test_simulate_path_also_flips(client, db_session, dryrun_osdf):
@@ -207,6 +221,7 @@ async def test_simulate_path_also_flips(client, db_session, dryrun_osdf):
     msa_cache_entries insert, so the trigger applies there too."""
     seq = next(_SEQS)
     req, _ = await _request(client, sequence=seq, requester=OSPOOL)
+    await _set_publish_source(db_session, req["ingestion_id"], OSG)
     r = await _complete(client, req["ingestion_id"])
     assert r.status_code == 200, r.text
     row = await _rows(db_session, req["ingestion_id"])
@@ -214,11 +229,13 @@ async def test_simulate_path_also_flips(client, db_session, dryrun_osdf):
     assert row.entry_source == OSG and row.ingestion_source == OSG
 
 
-async def test_stats_counts_authorized_upload_as_osg_immediately(
+async def test_stats_counts_publish_source_upload_as_osg_immediately(
     client, db_session, osdf_stub
 ):
     s0 = (await client.get("/v1/stats")).json()["data"]
-    await _upload(client, osdf_stub, requester=CHTC)
+    await _upload(
+        client, osdf_stub, requester=CHTC, db_session=db_session, publish_source=OSG
+    )
     s1 = (await client.get("/v1/stats")).json()["data"]
     assert s1["osgGenerated"] == s0["osgGenerated"] + 1
     assert s1["communityContributed"] == s0["communityContributed"]

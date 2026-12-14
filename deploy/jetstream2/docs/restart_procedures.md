@@ -14,7 +14,7 @@ nudge.
 - **Postgres data** — `/mnt/pgdata` is `/etc/fstab`-mounted (the line added at
   first setup); the symlink to `/media/volume/af3-cache-volume` survives reboots.
 - **Caddy's local cert** — persisted in the `caddy_data` named volume.
-- **`/opt/af3-cache/`, `.env.api`, `.env.prod`** — they're files on the root disk.
+- **`/opt/af3-cache/`, `.env.api`, `.env.prod`, `auth.yaml`** — they're files on the root disk.
 - **Cron jobs** (`backup.sh`, `reclassify.sh`) — crontab persists.
 
 ## What does NOT auto-recover
@@ -23,6 +23,11 @@ nudge.
   it. Restart it manually if it was mid-drain (safe to re-run — cursor restarts
   at 0 and the `WHERE` skips already-classified rows, so it just resumes
   draining the remaining backlog).
+- **Inbound auth state** — the token cache, rate-limit counters and pending
+  device logins live in the api process (`auth.md`, "Known limits"). Nothing
+  to do: they rebuild on their own, at the cost of one CILogon userinfo call
+  per live token. If CILogon is unreachable when the api comes back, token
+  callers fail until it recovers; API-key callers are unaffected.
 - **Anything you started via `docker compose down`** instead of just `stop` —
   those are *removed*, not stopped; restart policy doesn't help.
 
@@ -59,6 +64,7 @@ echo "drain pid=$!"
 # A: the actual API works end to end (auth + DB roundtrip)
 ADM=$(grep '^ADMIN_API_KEY=' /opt/af3-cache/deploy/jetstream2/.env.api | cut -d= -f2)
 curl -sk https://149.165.170.71.sslip.io/v1/admin/config -H "X-API-Key: $ADM"
+#    (valid while the admin tier in auth.yaml lists admin_key; see auth.md)
 
 # B: diamond still reachable inside the api container (the /opt/diamond mount)
 docker exec af3cache-api-1 /opt/diamond/diamond --version 2>&1 | head -1
@@ -74,7 +80,7 @@ So you don't lose them:
 
 - Postgres data (`/mnt/pgdata` host bind)
 - Caddy certs + ACME state (`caddy_data` named volume)
-- `.env.api` / `.env.prod` (mode 600 files on disk)
+- `.env.api` / `.env.prod` / `auth.yaml` (mode 600 files on disk)
 - Any classification work in progress (it's all in Postgres)
 
 ## Things you'd lose only if you delete a volume

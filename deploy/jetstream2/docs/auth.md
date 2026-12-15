@@ -240,8 +240,8 @@ of several issuers; more or fewer than one entry is a validation error.
 | Key | Default | Rules and meaning |
 |---|---|---|
 | `issuer` | required | `http(s)://` URL. Compared byte for byte with the `iss` claim of the userinfo response. The endpoints (userinfo, device authorization, token) come from OIDC discovery under this URL. |
-| `client_id` | required | non-empty. The COmanage-registered CILogon client used for device logins. |
-| `client_secret` | required | non-empty. Never logged. |
+| `client_id` | required here or in `CILOGON_CLIENT_ID` | non-empty. The COmanage-registered CILogon client used for device logins. |
+| `client_secret` | required here or in `CILOGON_CLIENT_SECRET` | non-empty. Never logged. |
 | `device_scopes` | `[openid, profile, email, org.cilogon.userinfo]` | scopes requested by a device login |
 | `requester_claims` | `[eppn, email, sub]` | at least one entry. The first claim that is present and non-empty becomes the caller's `requester`. |
 | `accepted_audiences` | `[]` | additional `aud` values accepted in a userinfo response. `client_id` is always accepted. |
@@ -250,6 +250,16 @@ of several issuers; more or fewer than one entry is a validation error.
 | `token_cache.token_lifetime_seconds` | `900` | > 0. A token is evicted at `nbf` + this. Keep it equal to the lifetime in the client registration. |
 | `token_cache.upstream_timeout_seconds` | `5` | > 0. Timeout of one userinfo call. |
 | `token_cache.max_entries` | `10000` | > 0. Least-recently-used eviction beyond this, negative entries included. |
+
+**Client from the environment.** `CILOGON_CLIENT_ID` and
+`CILOGON_CLIENT_SECRET` each override the matching key in the file; a blank
+value counts as unset. With both set, the file can omit the two keys and then
+holds no secret, so on Kubernetes the policy can be a ConfigMap and the client
+a (Sealed)Secret exposed through `envFrom`. The api log names the variables it
+used, never their values. The checker and `scripts/auth_probe.py` apply the
+same override from their own environment (or a `.env` in the working
+directory): run on the host against a file without the two keys, they need the
+variables set there too.
 
 `accepted_audiences` matters for job tokens: if credmon obtains them with a
 different CILogon client than the one in `client_id`, their `aud` is that

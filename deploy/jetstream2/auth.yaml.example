@@ -25,6 +25,8 @@ issuers:
     issuer: https://cilogon.org          # endpoints come from OIDC discovery
     # The WHOLE client ID exactly as COmanage shows it, replacing CHANGE-ME
     # entirely. It looks like "cilogon:oa4mp,2012:/client_id/<hex>".
+    # CILOGON_CLIENT_ID / CILOGON_CLIENT_SECRET in the environment override
+    # these two; with both set, the two lines can be deleted.
     client_id: "CHANGE-ME"
     client_secret: "CHANGE-ME"
     device_scopes: [openid, profile, email, org.cilogon.userinfo]

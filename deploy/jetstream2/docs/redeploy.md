@@ -764,7 +764,8 @@ Needed before stage 2 (not for the first deploy, which runs with
 - The COmanage-registered **CILogon client**: device grant enabled, scopes
   `openid profile email org.cilogon.userinfo`, `isMemberOf` released. Its
   client ID and client secret go into `auth.yaml` (`issuers.cilogon.client_id`
-  / `client_secret`).
+  / `client_secret`), or into `.env.api` as `CILOGON_CLIENT_ID` /
+  `CILOGON_CLIENT_SECRET`, which override the file.
 - The **client ID that credmon's job tokens carry in `aud`**, if credmon uses
   a different CILogon client than the one above. It goes into
   `accepted_audiences`. Without it every job token is rejected with 401; in

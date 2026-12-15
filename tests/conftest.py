@@ -52,6 +52,9 @@ os.environ.setdefault("ADMIN_API_KEY", "admin-test-key")
 os.environ.setdefault("TOKEN_ISSUER_IMPL", "stub")
 os.environ.setdefault("OSDF_CLIENT_IMPL", "stub")
 os.environ["AUTH_CONFIG_FILE"] = str(_AUTH_FILE)
+# Blank = unset; also shields the tests from a developer's .env.
+os.environ["CILOGON_CLIENT_ID"] = ""
+os.environ["CILOGON_CLIENT_SECRET"] = ""
 
 
 async def _recreate_database() -> None:

@@ -12,6 +12,7 @@ from app.core.auth_config import (
     path_matches,
     render_url,
 )
+from app.core.config import get_settings
 from tests.fake_cilogon import base_auth_doc
 
 
@@ -51,6 +52,62 @@ def test_roundtrip_from_file(tmp_path):
     cfg = load_auth_config(p)
     assert cfg.enabled and not cfg.monitor
     assert cfg.source == str(p)
+
+
+@pytest.fixture
+def client_env(monkeypatch):
+    """Set the CILOGON_CLIENT_* variables and drop the cached settings."""
+
+    def set_env(client_id, client_secret):
+        monkeypatch.setenv("CILOGON_CLIENT_ID", client_id)
+        monkeypatch.setenv("CILOGON_CLIENT_SECRET", client_secret)
+        get_settings.cache_clear()
+
+    yield set_env
+    monkeypatch.undo()
+    get_settings.cache_clear()
+
+
+def _write(tmp_path, doc):
+    p = tmp_path / "auth.yaml"
+    p.write_text(yaml.safe_dump(doc))
+    return p
+
+
+def test_client_from_env_when_file_omits_it(tmp_path, client_env, caplog):
+    doc = base_auth_doc()
+    del doc["issuers"]["cilogon"]["client_id"]
+    del doc["issuers"]["cilogon"]["client_secret"]
+    p = _write(tmp_path, doc)
+    client_env("", "")
+    with pytest.raises(AuthConfigError, match="client_id.*client_secret"):
+        load_auth_config(p)
+    client_env("cilogon:/client_id/env", "env-s3cret")
+    with caplog.at_level("INFO"):
+        cfg = load_auth_config(p)
+    assert cfg.issuer.client_id == "cilogon:/client_id/env"
+    assert cfg.issuer.client_secret == "env-s3cret"
+    assert "cilogon:/client_id/env" in cfg.issuer.audiences
+    assert "env-s3cret" not in caplog.text
+    assert "env-s3cret" not in repr(get_settings())
+
+
+def test_client_env_overrides_file_per_value_and_blank_is_unset(tmp_path, client_env):
+    doc = base_auth_doc()
+    p = _write(tmp_path, doc)
+    client_env("  ", "env-s3cret")
+    cfg = load_auth_config(p)
+    assert cfg.issuer.client_id == doc["issuers"]["cilogon"]["client_id"]
+    assert cfg.issuer.client_secret == "env-s3cret"
+
+
+def test_client_env_leaves_bad_issuers_to_validation(tmp_path, client_env):
+    client_env("id", "env-s3cret")
+    for issuers in ({}, [], {"cilogon": None}):
+        doc = base_auth_doc()
+        doc["issuers"] = issuers
+        with pytest.raises(AuthConfigError, match="issuer"):
+            load_auth_config(_write(tmp_path, doc))
 
 
 def _bad(mutate, match):

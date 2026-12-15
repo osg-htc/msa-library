@@ -34,6 +34,11 @@ class Settings(BaseSettings):
     # in the file gives the pre-OIDC behaviour. See app/core/auth_config.py and
     # deploy/jetstream2/auth.yaml.example.
     auth_config_file: str = "/etc/af3cache/auth.yaml"
+    # CILogon client for auth.yaml's single issuer. When set (non-blank) each
+    # overrides `client_id` / `client_secret` in the file, which may then omit
+    # them: the policy can be a plain ConfigMap and the client a Secret.
+    cilogon_client_id: str | None = Field(default=None, repr=False)
+    cilogon_client_secret: str | None = Field(default=None, repr=False)
 
     # Token issuer: inprocess (prod: sign the WLCG JWT in process with the
     # registry key) | pelican (prod fallback: `pelican token create`) | local

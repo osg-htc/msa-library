@@ -12,6 +12,10 @@ route no entry covers, so a route added later cannot ship unprotected, and an
 entry that matches no route or an option name no route supports, so a typo
 cannot silently protect nothing.
 
+The issuer's client_id / client_secret may come from CILOGON_CLIENT_ID /
+CILOGON_CLIENT_SECRET instead, which win over the file, so the file itself
+need not hold a secret.
+
 Check a file without starting the app:
 
     python -m app.core.auth_config deploy/jetstream2/auth.yaml
@@ -40,6 +44,7 @@ from pydantic import (
 )
 
 from app.auth.groups import Rule
+from app.core.config import get_settings
 
 log = logging.getLogger("af3cache.auth.config")
 
@@ -696,6 +701,29 @@ def parse_auth_config(data: Any, *, source: str | None = None) -> AuthConfig:
     return AuthConfig(file=parsed, source=source)
 
 
+def _apply_client_env(data: Any) -> list[str]:
+    """Overlay the CILogon client from the environment onto the parsed file.
+    Returns the names of the variables applied. Blank counts as unset. A
+    document without exactly one issuer mapping is left for validation to
+    report."""
+    issuers = data.get("issuers") if isinstance(data, dict) else None
+    if not isinstance(issuers, dict) or len(issuers) != 1:
+        return []
+    issuer = next(iter(issuers.values()))
+    if not isinstance(issuer, dict):
+        return []
+    settings = get_settings()
+    applied: list[str] = []
+    for key, value in (
+        ("client_id", settings.cilogon_client_id),
+        ("client_secret", settings.cilogon_client_secret),
+    ):
+        if value and value.strip():
+            issuer[key] = value
+            applied.append(f"CILOGON_{key.upper()}")
+    return applied
+
+
 def load_auth_config(path: str | os.PathLike) -> AuthConfig:
     path = os.fspath(path)
     if not os.path.exists(path):
@@ -720,7 +748,10 @@ def load_auth_config(path: str | os.PathLike) -> AuthConfig:
         where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
         problem = getattr(e, "problem", None) or "invalid YAML"
         raise AuthConfigError(f"{path}: cannot parse: {problem}{where}") from None
+    from_env = _apply_client_env(data)
     cfg = parse_auth_config(data, source=path)
+    if from_env:
+        log.info("auth: issuer client taken from the environment: %s", ", ".join(from_env))
     f = cfg.file
     log.info(
         "auth: loaded %s: enabled=%s enforcement=%s issuer=%s groups=%s routes=%d",
